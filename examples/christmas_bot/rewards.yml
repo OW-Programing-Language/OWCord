@@ -1,0 +1,21 @@
+# One virtual reward per day. Each pool must total exactly 100%.
+year: 2026
+timezone: Europe/Paris
+default-rewards:
+  - name: "100 Coins"
+    chance: 60
+  - name: "500 Coins"
+    chance: 25
+  - name: "Rare Christmas Crate"
+    chance: 10
+  - name: "Legendary Christmas Crate"
+    chance: 5
+# Optional daily overrides replace the default pool.
+days:
+  24:
+    - name: "Christmas Mega Gift"
+      chance: 70
+    - name: "Legendary Christmas Crate"
+      chance: 25
+    - name: "Santa's Golden Gift"
+      chance: 5
