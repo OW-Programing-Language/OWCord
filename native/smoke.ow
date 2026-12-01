@@ -1,0 +1,23 @@
+import "NativeTransport.ow"
+import "NativeDailyRewards.ow"
+
+main:
+  set db: native_rewards_open(":memory:")
+  if: db == native_null()
+    call: ow_sys_fail("Native database open failed")
+  set first: native_reward_claim(db, "1", "2", "christmas", "2026-12-02", "First")
+  if: first != 1
+    call: ow_sys_fail("First claim failed")
+  set duplicate: native_reward_claim(db, "1", "2", "christmas", "2026-12-02", "Second")
+  if: duplicate != 0
+    call: ow_sys_fail("Duplicate was accepted")
+  set original: native_reward_lookup(db, "1", "2", "christmas", "2026-12-02")
+  if: original != "First"
+    call: ow_sys_fail("Original reward not preserved")
+  set other: native_reward_claim(db, "1", "3", "christmas", "2026-12-02", "Other")
+  if: other != 1
+    call: ow_sys_fail("User isolation failed")
+  set closed: native_rewards_close(db)
+  if: closed != 0
+    call: ow_sys_fail("Database close failed")
+  print: "OWCORD_NATIVE_STORAGE_PASS"

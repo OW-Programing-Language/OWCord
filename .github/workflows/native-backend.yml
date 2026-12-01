@@ -1,0 +1,30 @@
+name: OWCord native backend
+on:
+  push:
+    paths: ['native/**', '.github/workflows/native-backend.yml']
+  pull_request:
+    paths: ['native/**', '.github/workflows/native-backend.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: OW-Programing-Language/ow-lang
+          ref: 761a2a27e53dc483685d686af80b95afa9f71671
+          path: .build/ow-lang
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: sudo apt-get update && sudo apt-get install -y clang pkg-config libyaml-dev libcurl4-openssl-dev libssl-dev libsqlite3-dev
+      - run: mvn -B -ntp -f .build/ow-lang/pom.xml -DskipTests package
+      - run: |
+          java -jar .build/ow-lang/target/OwIDE.jar deps install native
+          java -jar .build/ow-lang/target/OwIDE.jar llvm native/smoke.ow /tmp/owcord-native.ll
+          clang -g -fsanitize=address,undefined /tmp/owcord-native.ll .build/ow-lang/native-system/ow_system.c $(pkg-config --cflags --libs yaml-0.1 libcurl openssl sqlite3) -o /tmp/owcord-native
+          /tmp/owcord-native
