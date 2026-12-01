@@ -1,0 +1,116 @@
+# Christmas Advent calendar using OWCord v0.14 and persistent DailyRewards.
+import "@flow/src/App.ow"
+import "../../src/gateway/api/GatewayApi.ow"
+import "../../src/gateway/infra/JvmGateway.ow"
+import "../../src/rest/api/RestApi.ow"
+import "../../src/rest/infra/JvmRest.ow"
+import "../../src/client/OWCordClient.ow"
+import "../../src/components/DiscordUI.ow"
+import "../../src/commands/CommandOptions.ow"
+import "../../src/scheduling/DailyRewards.ow"
+
+fn day_date(config, day):
+  set suffix: str(day)
+  if: day < 10
+    set suffix: "0" + suffix
+  return: str(config.year) + "-12-" + suffix
+
+fn day_button(ui, config, calendar, history, day):
+  set date: day_date(config, day)
+  set id: config.campaign + "-day-" + str(day)
+  set i: 0
+  while: i < len(history)
+    if: history[i].date == date
+      return: ui.button(id, "✓ " + str(day), 3)
+    set i: i + 1
+  if: calendar.date == date
+    return: ui.button(id, "🎁 " + str(day), 1)
+  return: ui.button(id, "🔒 " + str(day), 2)
+
+fn calendar_payload(ui, config, calendar, history):
+  set description: "Open today's gift! One reward per day.\n🎁 Available  •  ✓ Collected  •  🔒 Unavailable\nCollected: " + str(len(history)) + "/24"
+  set embed: ui.embed("🎄 Christmas Calendar " + str(config.year), description, 2263842)
+  set row1: ui.row([day_button(ui, config, calendar, history, 1), day_button(ui, config, calendar, history, 2), day_button(ui, config, calendar, history, 3), day_button(ui, config, calendar, history, 4), day_button(ui, config, calendar, history, 5)])
+  set row2: ui.row([day_button(ui, config, calendar, history, 6), day_button(ui, config, calendar, history, 7), day_button(ui, config, calendar, history, 8), day_button(ui, config, calendar, history, 9), day_button(ui, config, calendar, history, 10)])
+  set row3: ui.row([day_button(ui, config, calendar, history, 11), day_button(ui, config, calendar, history, 12), day_button(ui, config, calendar, history, 13), day_button(ui, config, calendar, history, 14), day_button(ui, config, calendar, history, 15)])
+  set row4: ui.row([day_button(ui, config, calendar, history, 16), day_button(ui, config, calendar, history, 17), day_button(ui, config, calendar, history, 18), day_button(ui, config, calendar, history, 19), day_button(ui, config, calendar, history, 20)])
+  set row5: ui.row([day_button(ui, config, calendar, history, 21), day_button(ui, config, calendar, history, 22), day_button(ui, config, calendar, history, 23), day_button(ui, config, calendar, history, 24), ui.button(config.campaign + "-inventory", "Inventory", 2)])
+  return: ui.message("", [embed], [row1, row2, row3, row4, row5])
+
+fn show_inventory(bot, daily, event, config):
+  call: bot.defer(event, 1)
+  set records: daily.history(event.guild_id, event.user_id, config.campaign, config.start_date, config.end_date)
+  set content: "🎒 Christmas inventory — " + str(len(records)) + "/24 gifts\n"
+  if: len(records) == 0
+    set content: content + "No gifts yet. Open today's calendar door!"
+  set i: 0
+  while: i < len(records)
+    set content: content + "\n" + records[i].date + " — " + records[i].reward
+    set i: i + 1
+  call: bot.edit_original(event, content)
+
+fn show_calendar(bot, daily, ui, event, config):
+  set calendar: daily.calendar(config.zone)
+  set history: daily.history(event.guild_id, event.user_id, config.campaign, config.start_date, config.end_date)
+  call: bot.reply_rich_private(event, calendar_payload(ui, config, calendar, history))
+
+fn claim_door(bot, daily, event, config):
+  call: bot.defer(event, 1)
+  set now: daily.calendar(config.zone)
+  if: now.year != config.year or now.month != 12 or now.day > 24
+    call: bot.edit_original(event, "The Christmas calendar is closed.")
+    return: 0
+  set today_id: config.campaign + "-day-" + str(now.day)
+  if: event.custom_id != today_id
+    call: bot.edit_original(event, "That door is unavailable. You can only open today's gift.")
+    return: 0
+  set existing: daily.lookup(event.guild_id, event.user_id, config.campaign, now.date)
+  if: existing.status == "found"
+    call: bot.edit_original(event, "Already collected: " + existing.reward)
+    return: 0
+  set reward: extension("owcord.christmas.roll", now.day)
+  # Restrict the claim to the exact clicked date to prevent midnight rollover.
+  set result: daily.claim(event.guild_id, event.user_id, config.campaign, config.zone, now.date, now.date, reward)
+  if: result.status == "claimed"
+    call: bot.edit_original(event, "🎁 You won: " + result.reward + "! Saved in /christmas inventory. Reopen the calendar to refresh it.")
+  else if: result.status == "duplicate"
+    call: bot.edit_original(event, "Already collected: " + result.reward)
+  else:
+    call: bot.edit_original(event, "The date changed. Reopen the calendar.")
+  return: 1
+
+main:
+  set config: json_parse(extension("owcord.christmas.config"))
+  set app: new App()
+  call: app.use_native_as(OWCord.JvmGateway, "DISCORD_GATEWAY")
+  call: app.use_native_as(OWCord.JvmRest, "DISCORD_REST")
+  call: assert(app.boot() == 1, "Christmas bot: boot")
+  set gateway DISCORD_GATEWAY: app.service("gateway")
+  set rest DISCORD_REST: app.service("rest")
+  set bot: new OWCordClient(gateway, rest)
+  set daily: new DailyRewards()
+  set ui: new DiscordUI()
+  set options: new CommandOptions()
+  set guild: extension("owcord.test.guild_id")
+  set calendar_command: options.subcommand("calendar", "Open your Christmas calendar", [])
+  set inventory_command: options.subcommand("inventory", "See your collected gifts", [])
+  call: assert(bot.command_options("christmas", "Christmas Advent event", "christmas", [calendar_command, inventory_command]) == 1)
+  call: assert(bot.subcommand_handler("christmas", "calendar", "calendar") == 1)
+  call: assert(bot.subcommand_handler("christmas", "inventory", "inventory") == 1)
+  call: assert(bot.sync_dev_commands() == 1, "Christmas bot: register")
+  print: "CHRISTMAS_BOT_READY"
+  while: 1 == 1
+    set event: bot.next(250)
+    if: event.kind == "error"
+      throw: "Christmas bot: Gateway error"
+    else if: event.guild_id == guild
+      if: event.kind == "command"
+        if: event.handler == "calendar"
+          call: show_calendar(bot, daily, ui, event, config)
+        else if: event.handler == "inventory"
+          call: show_inventory(bot, daily, event, config)
+      else if: event.kind == "component"
+        if: event.custom_id == config.campaign + "-inventory"
+          call: show_inventory(bot, daily, event, config)
+        else if: index_of(event.custom_id, config.campaign + "-day-") == 0
+          call: claim_door(bot, daily, event, config)
