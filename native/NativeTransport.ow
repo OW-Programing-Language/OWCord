@@ -1,0 +1,32 @@
+# LLVM-only transport adapters; the JVM SDK remains independently supported.
+import "@owsystem/native-system/System.ow"
+
+# Callers supply a relative Discord API v10 path (e.g. /users/@me).
+# The fixed origin and disabled redirects keep credentials on Discord.
+fn native_rest_request(method string, path string, token string, body string) -> ptr:
+  return: ow_sys_http(method, "https://discord.com/api/v10/" + path, "Bot " + token, body)
+
+fn native_rest_status(response ptr) -> int:
+  return: ow_sys_http_status(response)
+
+fn native_rest_body(response ptr) -> string:
+  return: system_text(ow_sys_http_body(response))
+
+fn native_rest_close(response ptr) -> int:
+  return: ow_sys_http_close(response)
+
+# Raw WSS transport only; protocol heartbeat/Identify/Resume are not here yet.
+fn native_gateway_open() -> ptr:
+  return: ow_sys_ws_open("wss://gateway.discord.gg/?v=10&encoding=json")
+
+fn native_gateway_send(socket ptr, payload string) -> int:
+  return: ow_sys_ws_send(socket, payload)
+
+fn native_gateway_poll(socket ptr) -> int:
+  return: ow_sys_ws_poll(socket)
+
+fn native_gateway_chunk(socket ptr) -> string:
+  return: system_text(ow_sys_ws_data(socket))
+
+fn native_gateway_close(socket ptr) -> int:
+  return: ow_sys_ws_close(socket)
