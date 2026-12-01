@@ -1,0 +1,82 @@
+import "@owsystem/native-system/System.ow"
+
+# Separate experimental schema; do not switch an existing campaign without migration.
+fn native_rewards_open(path string) -> ptr:
+  set db: ow_sys_sqlite_open(path)
+  if: db == native_null()
+    return: native_null()
+  set stmt: ow_sys_sqlite_prepare(db, "CREATE TABLE IF NOT EXISTS native_claims (guild TEXT NOT NULL,user_id TEXT NOT NULL,campaign TEXT NOT NULL,day TEXT NOT NULL,reward TEXT NOT NULL CHECK(length(reward)>0),PRIMARY KEY(guild,user_id,campaign,day))")
+  if: stmt == native_null()
+    call: ow_sys_sqlite_close(db)
+    return: native_null()
+  set status: ow_sys_sqlite_step(stmt)
+  call: ow_sys_sqlite_finalize(stmt)
+  if: status != 101
+    call: ow_sys_sqlite_close(db)
+    return: native_null()
+  return: db
+
+fn native_claim_bind(stmt ptr, guild string, user string, campaign string, day string) -> int:
+  if: ow_sys_sqlite_bind_text(stmt, 1, guild) != 0
+    return: 0
+  if: ow_sys_sqlite_bind_text(stmt, 2, user) != 0
+    return: 0
+  if: ow_sys_sqlite_bind_text(stmt, 3, campaign) != 0
+    return: 0
+  if: ow_sys_sqlite_bind_text(stmt, 4, day) != 0
+    return: 0
+  return: 1
+
+# Result: 1 inserted, 0 already exists, -1 database failure.
+# Date/window authorization belongs to the caller until native calendar support.
+fn native_reward_claim(db ptr, guild string, user string, campaign string, day string, reward string) -> int:
+  if: reward == ""
+    return: 0 - 1
+  set stmt: ow_sys_sqlite_prepare(db, "INSERT INTO native_claims(guild,user_id,campaign,day,reward) VALUES(?,?,?,?,?) ON CONFLICT(guild,user_id,campaign,day) DO NOTHING RETURNING reward")
+  if: stmt == native_null()
+    return: 0 - 1
+  if: native_claim_bind(stmt, guild, user, campaign, day) != 1
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0 - 1
+  if: ow_sys_sqlite_bind_text(stmt, 5, reward) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0 - 1
+  set status: ow_sys_sqlite_step(stmt)
+  if: status == 100
+    set completed: ow_sys_sqlite_step(stmt)
+    set finalized: ow_sys_sqlite_finalize(stmt)
+    if: completed != 101
+      return: 0 - 1
+    if: finalized != 0
+      return: 0 - 1
+    return: 1
+  set finalized: ow_sys_sqlite_finalize(stmt)
+  if: status == 101
+    if: finalized == 0
+      return: 0
+  return: 0 - 1
+
+# Return the immutable stored reward. Database errors abort rather than being
+# confused with a missing claim. Empty string means absent.
+fn native_reward_lookup(db ptr, guild string, user string, campaign string, day string) -> string:
+  set stmt: ow_sys_sqlite_prepare(db, "SELECT reward FROM native_claims WHERE guild=? AND user_id=? AND campaign=? AND day=?")
+  if: stmt == native_null()
+    call: ow_sys_fail("Native reward lookup: prepare failed")
+    return: ""
+  if: native_claim_bind(stmt, guild, user, campaign, day) != 1
+    call: ow_sys_sqlite_finalize(stmt)
+    call: ow_sys_fail("Native reward lookup: bind failed")
+    return: ""
+  set status: ow_sys_sqlite_step(stmt)
+  set reward: ""
+  if: status == 100
+    set reward: system_text(ow_sys_sqlite_text(stmt, 0))
+  else if: status != 101
+    call: ow_sys_sqlite_finalize(stmt)
+    call: ow_sys_fail("Native reward lookup: step failed")
+    return: ""
+  call: ow_sys_sqlite_finalize(stmt)
+  return: reward
+
+fn native_rewards_close(db ptr) -> int:
+  return: ow_sys_sqlite_close(db)
