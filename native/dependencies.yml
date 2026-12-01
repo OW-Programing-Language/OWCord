@@ -1,0 +1,9 @@
+format: 1
+repositories:
+  - id: github
+    url: https://github.com
+dependencies:
+  - name: owsystem
+    repository: github
+    path: OW-Programing-Language/ow-lang
+    version: 761a2a27e53dc483685d686af80b95afa9f71671
