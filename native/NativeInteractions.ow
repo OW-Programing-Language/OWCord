@@ -1,0 +1,25 @@
+import "NativeTransport.ow"
+import "@owsystem/native-system/Extra.ow"
+
+# API v10 response payloads. Tokens are never written to logs.
+fn native_rest_command(token string,application string,guild string,schema string) -> int:
+  set response: native_rest_request("POST","applications/" + application + "/guilds/" + guild + "/commands",token,schema)
+  if: response == native_null()
+    return: 0-1
+  set status: native_rest_status(response)
+  call: native_rest_close(response)
+  return: status
+
+fn native_interaction_reply(id string,token string,data string) -> int:
+  set response: ow_sys_http("POST","https://discord.com/api/v10/interactions/" + id + "/" + token + "/callback","","{\"type\":4,\"data\":" + data + "}")
+  if: response == native_null()
+    return: 0-1
+  set status: ow_sys_http_status(response)
+  call: ow_sys_http_close(response)
+  return: status
+
+fn native_private_text(content string) -> string:
+  return: "{\"flags\":64,\"content\":" + system_json_quote(content) + "}"
+
+fn native_interaction_user(event ptr) -> string:
+  return: system_json_string(ow_sys_json_get(ow_sys_json_get(event,"member"),"user"),"id")
