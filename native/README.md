@@ -9,3 +9,7 @@ Not production-ready: the full existing OWCordClient, flOW runtime lifecycle, na
 Use a separate native test database. Do not mix JVM and native reward stores for a live campaign. Verify and migrate existing records before switching.
 
 Build as shown in .github/workflows/native-backend.yml. WSS requires a libcurl build advertising that protocol. Native transport handles must be explicitly released. The current native REST adapter accepts a trusted relative endpoint, not arbitrary user-provided URLs. No tokens are stored in the repository.
+
+## Phase 2 (experimental)
+
+NativeGateway.ow builds Identify/Resume/Heartbeat payloads and processes ACK, sequence, reconnect and invalid-session events. NativeInteractions.ow provides guild command registration and ephemeral callbacks. CompatibleRewards.ow implements the existing JVM SQLite record format, including atomic duplicate protection and JSON payloads; the smoke fixture reads a JVM-format record and inserts a native record. This is not a complete session supervisor, rate-limit implementation or full SDK parity. Use a copy of the database for testing; keep JVM production deployment unchanged.

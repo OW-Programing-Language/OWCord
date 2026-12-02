@@ -1,0 +1,78 @@
+import "@owsystem/native-system/Extra.ow"
+
+# Use the same hex-encoded record key and JSON payload as JdbcDailyRewardStorage.
+# A native/JVM restart therefore sees the same inventory, not a second store.
+fn compatible_rewards_open(path string) -> ptr:
+  set db: ow_sys_sqlite_open(path)
+  if: db == native_null()
+    return: native_null()
+  set stmt: ow_sys_sqlite_prepare(db,"CREATE TABLE IF NOT EXISTS owcord_daily_records (record_key VARCHAR(300) PRIMARY KEY,payload TEXT NOT NULL)")
+  if: stmt == native_null()
+    call: ow_sys_sqlite_close(db)
+    return: native_null()
+  set status: ow_sys_sqlite_step(stmt)
+  call: ow_sys_sqlite_finalize(stmt)
+  if: status != 101
+    call: ow_sys_sqlite_close(db)
+    return: native_null()
+  return: db
+
+fn compatible_reward_key(guild string,user string,campaign string,day string) -> string:
+  return: "claims/" + guild + "/" + campaign + "/" + user + "/" + day
+
+fn compatible_reward_lookup(db ptr,guild string,user string,campaign string,day string) -> string:
+  set stmt: ow_sys_sqlite_prepare(db,"SELECT payload FROM owcord_daily_records WHERE record_key=lower(hex(?))")
+  if: stmt == native_null()
+    call: ow_sys_fail("Reward lookup prepare failed")
+    return: ""
+  if: ow_sys_sqlite_bind_text(stmt,1,compatible_reward_key(guild,user,campaign,day)) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    call: ow_sys_fail("Reward lookup bind failed")
+    return: ""
+  set result: ow_sys_sqlite_step(stmt)
+  set payload: ""
+  if: result == 100
+    set payload: system_text(ow_sys_sqlite_text(stmt,0))
+  call: ow_sys_sqlite_finalize(stmt)
+  if: result == 101
+    return: ""
+  if: result != 100
+    call: ow_sys_fail("Reward lookup failed")
+    return: ""
+  set doc: ow_sys_json_parse(payload)
+  if: doc == native_null()
+    call: ow_sys_fail("Invalid reward record")
+    return: ""
+  set reward: system_json_string(doc,"reward")
+  call: ow_sys_json_close(doc)
+  if: reward == ""
+    call: ow_sys_fail("Missing reward record")
+  return: reward
+
+fn compatible_reward_claim(db ptr,guild string,user string,campaign string,day string,reward string) -> int:
+  if: reward == ""
+    return: 0-1
+  set stamp: system_owned_text(ow_sys_utc_timestamp())
+  set payload: "{\"guild_id\":" + system_json_quote(guild) + ",\"user_id\":" + system_json_quote(user) + ",\"campaign\":" + system_json_quote(campaign) + ",\"date\":" + system_json_quote(day) + ",\"reward\":" + system_json_quote(reward) + ",\"claimed_at\":" + system_json_quote(stamp) + "}"
+  set stmt: ow_sys_sqlite_prepare(db,"INSERT INTO owcord_daily_records(record_key,payload) VALUES(lower(hex(?)),?) ON CONFLICT(record_key) DO NOTHING RETURNING payload")
+  if: stmt == native_null()
+    return: 0-1
+  if: ow_sys_sqlite_bind_text(stmt,1,compatible_reward_key(guild,user,campaign,day)) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  if: ow_sys_sqlite_bind_text(stmt,2,payload) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  set status: ow_sys_sqlite_step(stmt)
+  if: status == 100
+    set end: ow_sys_sqlite_step(stmt)
+    set finish: ow_sys_sqlite_finalize(stmt)
+    if: end == 101
+      if: finish == 0
+        return: 1
+    return: 0-1
+  set finish: ow_sys_sqlite_finalize(stmt)
+  if: status == 101
+    if: finish == 0
+      return: 0
+  return: 0-1
