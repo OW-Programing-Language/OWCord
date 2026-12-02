@@ -1,0 +1,87 @@
+import "NativeTransport.ow"
+import "@owsystem/native-system/Extra.ow"
+
+# A complete text message can span transport chunks and continuation frames.
+# libcurl flags: TEXT=1, BINARY=2, CONT=4, CLOSE=8, PING=16, PONG=64.
+# The shared text adapter rejects NUL and enforces a 4 MiB message bound.
+fn native_gateway_message(socket ptr, timeout int) -> string:
+  set start: ow_sys_monotonic_ms()
+  set message: ""
+  while: ow_sys_monotonic_ms() - start < timeout
+    set status: native_gateway_poll(socket)
+    if: status < 0
+      return: ""
+    if: status == 0
+      call: ow_sys_sleep_ms(10)
+    else:
+      set flags: ow_sys_ws_flags(socket)
+      if: mod(flags / 8, 2) == 1
+        return: ""
+      if: mod(flags / 2, 2) == 1
+        return: ""
+      if: mod(flags / 16, 2) == 0
+        if: mod(flags / 64, 2) == 0
+          set message: message + native_gateway_chunk(socket)
+          if: len(message) > 4194304
+            return: ""
+          if: ow_sys_ws_more(socket) == 0
+            if: mod(flags / 4, 2) == 0
+              return: message
+  return: ""
+
+fn native_gateway_heartbeat(seq int) -> string:
+  if: seq < 0
+    return: "{\"op\":1,\"d\":null}"
+  return: "{\"op\":1,\"d\":" + system_owned_text(ow_sys_format_int(seq)) + "}"
+
+fn native_gateway_identify(token string, intents int) -> string:
+  return: "{\"op\":2,\"d\":{\"token\":" + system_json_quote(token) + ",\"intents\":" + system_owned_text(ow_sys_format_int(intents)) + ",\"properties\":{\"os\":\"linux\",\"browser\":\"OWCord\",\"device\":\"OWCord\"}}}"
+
+fn native_gateway_resume(token string, session string, seq int) -> string:
+  return: "{\"op\":6,\"d\":{\"token\":" + system_json_quote(token) + ",\"session_id\":" + system_json_quote(session) + ",\"seq\":" + system_owned_text(ow_sys_format_int(seq)) + "}}"
+
+# Validate HELLO and return heartbeat interval; zero on malformed event.
+fn native_gateway_interval(message string) -> int:
+  set doc: ow_sys_json_parse(message)
+  if: doc == native_null()
+    return: 0
+  set value: 0
+  if: system_json_int(doc,"op") == 10
+    set value: system_json_int(ow_sys_json_get(doc,"d"),"heartbeat_interval")
+  call: ow_sys_json_close(doc)
+  if: value < 1000
+    return: 0
+  if: value > 120000
+    return: 0
+  return: value
+
+# State [last sequence, waiting for heartbeat ACK].
+fn native_gateway_state() -> array:
+  return: [0-1,0]
+
+# Process protocol metadata before dispatch. 0 ignore, 1 dispatch,
+# 2 send heartbeat immediately, -1 reconnect/resume, -2 invalid session.
+fn native_gateway_event(state array,doc ptr) -> int:
+  set op: system_json_int(doc,"op")
+  if: op == 0
+    set seq: system_json_int(doc,"s")
+    if: seq < 0
+      return: 0-1
+    set state[0]: seq
+    return: 1
+  if: op == 11
+    set state[1]: 0
+    return: 0
+  if: op == 1
+    return: 2
+  if: op == 7
+    return: 0-1
+  if: op == 9
+    return: 0-2
+  return: 0
+
+fn native_gateway_send_heartbeat(socket ptr,state array) -> int:
+  if: native_gateway_send(socket,native_gateway_heartbeat(state[0])) != 0
+    return: 0-1
+  set state[1]: 1
+  return: 0
