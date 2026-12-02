@@ -9,9 +9,11 @@ record GatewayBotInfo(String url,int recommendedShards,int totalStarts,
                       int remainingStarts,long resetAfterMs,int maxConcurrency) {
     GatewayBotInfo {
         if (recommendedShards<1 || recommendedShards>4096 || totalStarts<1 ||
-            remainingStarts<0 || remainingStarts>totalStarts || resetAfterMs<1000 ||
-            resetAfterMs>86_400_000L || maxConcurrency<1 || maxConcurrency>4096)
-            throw new IllegalStateException("Invalid Gateway session limits");
+            remainingStarts<0 || remainingStarts>totalStarts || resetAfterMs<0 ||
+            resetAfterMs>Integer.MAX_VALUE || maxConcurrency<1 || maxConcurrency>4096)
+            throw new IllegalStateException("Invalid Gateway session limits: shards="+recommendedShards+
+                ", total="+totalStarts+", remaining="+remainingStarts+
+                ", reset_after="+resetAfterMs+", max_concurrency="+maxConcurrency);
         URI uri=URI.create(url);
         String host=uri.getHost();
         if (!"wss".equalsIgnoreCase(uri.getScheme()) || host==null ||

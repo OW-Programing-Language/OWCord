@@ -82,6 +82,24 @@ class GatewayShardingTest {
             GatewayBotInfo.parse("{\"url\":\"wss://gateway.discord.gg\"}"));
     }
 
+    @Test void acceptsBoundaryCountdownsAndDoesNotRecycleShortWindows() {
+        for (long reset : new long[]{0, 1, 999, 86400001, 172800000}) {
+            String json = "{\"url\":\"wss://gateway.discord.gg\",\"shards\":1,"
+                +"\"session_start_limit\":{\"total\":1000,\"remaining\":999,"
+                +"\"reset_after\":"+reset+",\"max_concurrency\":1}}";
+            GatewayBotInfo info=GatewayBotInfo.parse(json);
+            assertEquals(reset,info.resetAfterMs());
+            assertEquals(1,info.coordinator().concurrency());
+        }
+        AtomicLong now=new AtomicLong(1000000);
+        GatewayIdentifyCoordinator gate=new GatewayIdentifyCoordinator(1,1,1,1,now::get);
+        assertEquals(0,gate.reserveDelayMillis(0,1));
+        now.addAndGet(5100);
+        assertEquals(0,gate.reserveDelayMillis(0,1));
+        now.addAndGet(5100);
+        assertThrows(IllegalStateException.class,()->gate.reserveDelayMillis(0,1));
+    }
+
     @Test void identifyPayloadCarriesExactShardIdAndTotal() {
         Map<?,?> frame=(Map<?,?>)Json.parse(DiscordGateway.identifyPayload(
             "masked-test-token",513,3,8));
