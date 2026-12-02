@@ -51,6 +51,33 @@ class DiscordCommandPayloadTest {
         assertEquals(2, ((Map<?, ?>) ((List<?>) cmd.get("options")).get(0)).get("type"));
     }
 
+    @Test void acceptsChristmasSubcommandsWithoutArguments() {
+        var calendar = Map.of("type", 1, "name", "calendar",
+            "description", "Open your Christmas calendar", "options", List.of());
+        var inventory = Map.of("type", 1, "name", "inventory",
+            "description", "See your collected gifts");
+        String schema = opts(calendar, inventory);
+        Map<?, ?> cmd = (Map<?, ?>) Json.parse(
+            DiscordCommandPayload.command("christmas", "Christmas Advent event", null, schema));
+        List<?> options = (List<?>) cmd.get("options");
+        assertEquals(2, options.size());
+        for (Object option : options) {
+            assertEquals(1, ((Map<?, ?>) option).get("type"));
+            assertFalse(((Map<?, ?>) option).containsKey("options"));
+        }
+        assertDoesNotThrow(() -> DiscordCommandPayload.command("christmas", "Christmas", null,
+            opts(Map.of("type", 2, "name", "event", "description", "Event commands",
+                "options", List.of(calendar, inventory)))));
+        assertThrows(IllegalArgumentException.class, () ->
+            DiscordCommandPayload.command("christmas", "Christmas", null,
+                opts(Map.of("type", 2, "name", "event", "description", "Empty group",
+                    "options", List.of()))));
+        assertThrows(IllegalArgumentException.class, () ->
+            DiscordCommandPayload.command("christmas", "Christmas", null,
+                opts(Map.of("type", 1, "name", "calendar", "description", "Invalid",
+                    "options", "not an array"))));
+    }
+
     @Test void rejectsInvalidOptionSchemasFailClosed() {
         assertThrows(IllegalArgumentException.class, () ->
             DiscordCommandPayload.command("search", "Search", null,
@@ -131,12 +158,19 @@ class DiscordCommandPayloadTest {
             Map<?, ?> result = (Map<?, ?>) Json.parse(body.get());
             assertEquals(1, ((List<?>) result.get("options")).size());
 
+            String christmas = opts(Map.of("type", 1, "name", "calendar", "description", "Open calendar", "options", List.of()),
+                Map.of("type", 1, "name", "inventory", "description", "Show inventory", "options", List.of()));
+            assertEquals(201, rest.registerGuildCommandOptions("123", "456", "christmas", "Christmas event", christmas, ""));
+            Map<?, ?> christmasBody = (Map<?, ?>) Json.parse(body.get());
+            assertEquals("christmas", christmasBody.get("name"));
+            assertEquals(2, ((List<?>) christmasBody.get("options")).size());
+
             assertEquals(204, rest.replyAutocomplete("111", "interaction-token",
                 opts(Map.of("name", "Alpha", "value", "alpha"))));
             assertEquals("/interactions/111/interaction-token/callback", path.get());
             assertNull(auth.get(), "Interaction callbacks use the token, not bot authorization");
             assertEquals(8, ((Map<?, ?>) Json.parse(body.get())).get("type"));
-            assertEquals(2, calls.get());
+            assertEquals(3, calls.get());
         } finally { server.stop(0); }
     }
 }
