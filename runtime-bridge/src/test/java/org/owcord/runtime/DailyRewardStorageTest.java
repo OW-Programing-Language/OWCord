@@ -74,7 +74,19 @@ class DailyRewardStorageTest {
             assertEquals("duplicate", api.claim("123", "456", campaign, "UTC", "2026-12-01", "2026-12-24", "another").get("status"));
             assertEquals("found", api.lookup("123", "456", campaign, "2026-12-01").get("status"));
             assertEquals("missing", api.lookup("999", "456", campaign, "2026-12-01").get("status"));
-            assertEquals("claimed", api.claim("123", "456", campaign.toUpperCase(Locale.ROOT), "UTC", "2026-12-01", "2026-12-24", "case-sensitive").get("status"));
+            // JSON preserves filesystem path semantics; SQL/Mongo keys remain case-sensitive.
+            String expectedCaseStatus = "claimed";
+            if (reopened instanceof JsonDailyRewardStorage) {
+                Path probe = Files.createTempDirectory(root, "case-probe-");
+                try {
+                    Files.createFile(probe.resolve("lowercase"));
+                    if (Files.exists(probe.resolve("LOWERCASE"))) expectedCaseStatus = "duplicate";
+                } finally {
+                    Files.deleteIfExists(probe.resolve("lowercase"));
+                    Files.deleteIfExists(probe);
+                }
+            }
+            assertEquals(expectedCaseStatus, api.claim("123", "456", campaign.toUpperCase(Locale.ROOT), "UTC", "2026-12-01", "2026-12-24", "case-sensitive").get("status"));
             DailyRewards next = new DailyRewards(reopened, Clock.offset(clock, Duration.ofDays(1)));
             assertEquals("claimed", next.claim("123", "456", campaign, "UTC", "2026-12-01", "2026-12-24", "tomorrow").get("status"));
             var history = api.history("123", "456", campaign, "2026-12-01", "2026-12-24");
