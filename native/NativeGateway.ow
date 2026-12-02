@@ -1,9 +1,14 @@
+# LLVM has integer division but not the interpreter's mod builtin.
 import "NativeTransport.ow"
 import "@owsystem/native-system/Extra.ow"
 
 # A complete text message can span transport chunks and continuation frames.
 # libcurl flags: TEXT=1, BINARY=2, CONT=4, CLOSE=8, PING=16, PONG=64.
 # The shared text adapter rejects NUL and enforces a 4 MiB message bound.
+fn native_gateway_flag(flags int,mask int) -> int:
+  set n: flags / mask
+  return: n - (n / 2) * 2
+
 fn native_gateway_message(socket ptr, timeout int) -> string:
   set start: ow_sys_monotonic_ms()
   set message: ""
@@ -15,17 +20,17 @@ fn native_gateway_message(socket ptr, timeout int) -> string:
       call: ow_sys_sleep_ms(10)
     else:
       set flags: ow_sys_ws_flags(socket)
-      if: mod(flags / 8, 2) == 1
+      if: native_gateway_flag(flags,8) == 1
         return: ""
-      if: mod(flags / 2, 2) == 1
+      if: native_gateway_flag(flags,2) == 1
         return: ""
-      if: mod(flags / 16, 2) == 0
-        if: mod(flags / 64, 2) == 0
+      if: native_gateway_flag(flags,16) == 0
+        if: native_gateway_flag(flags,64) == 0
           set message: message + native_gateway_chunk(socket)
           if: len(message) > 4194304
             return: ""
           if: ow_sys_ws_more(socket) == 0
-            if: mod(flags / 4, 2) == 0
+            if: native_gateway_flag(flags,4) == 0
               return: message
   return: ""
 
