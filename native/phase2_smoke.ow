@@ -1,0 +1,52 @@
+import "NativeGateway.ow"
+import "NativeInteractions.ow"
+import "CompatibleRewards.ow"
+
+main:
+  if: native_gateway_interval("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}") != 45000
+    return: 1
+  set state: native_gateway_state()
+  set dispatch: ow_sys_json_parse("{\"op\":0,\"s\":42,\"t\":\"READY\",\"d\":{}}")
+  if: native_gateway_event(state,dispatch) != 1
+    return: 1
+  call: ow_sys_json_close(dispatch)
+  if: native_gateway_heartbeat(state[0]) != "{\"op\":1,\"d\":42}"
+    return: 1
+  set state[1]: 1
+  set ack: ow_sys_json_parse("{\"op\":11}")
+  call: native_gateway_event(state,ack)
+  call: ow_sys_json_close(ack)
+  if: state[1] != 0
+    return: 1
+  set reconnect: ow_sys_json_parse("{\"op\":7}")
+  if: native_gateway_event(state,reconnect) != 0-1
+    return: 1
+  call: ow_sys_json_close(reconnect)
+  set identify: ow_sys_json_parse(native_gateway_identify("fake",1))
+  if: system_json_int(identify,"op") != 2
+    return: 1
+  call: ow_sys_json_close(identify)
+  set reply: ow_sys_json_parse(native_private_text("Gift"))
+  if: system_json_int(reply,"flags") != 64
+    return: 1
+  call: ow_sys_json_close(reply)
+  set db: compatible_rewards_open(":memory:")
+  if: db == native_null()
+    return: 1
+  # JVM-format record written directly, same production schema/key.
+  set insert: ow_sys_sqlite_prepare(db,"INSERT INTO owcord_daily_records VALUES(lower(hex(?)),?)")
+  call: ow_sys_sqlite_bind_text(insert,1,"claims/123/christmas-2026/456/2026-12-01")
+  call: ow_sys_sqlite_bind_text(insert,2,"{\"reward\":\"Existing JVM gift\"}")
+  if: ow_sys_sqlite_step(insert) != 101
+    return: 1
+  call: ow_sys_sqlite_finalize(insert)
+  if: compatible_reward_lookup(db,"123","456","christmas-2026","2026-12-01") != "Existing JVM gift"
+    return: 1
+  if: compatible_reward_claim(db,"123","456","christmas-2026","2026-12-01","Do not overwrite") != 0
+    return: 1
+  if: compatible_reward_claim(db,"123","456","christmas-2026","2026-12-02","New native gift") != 1
+    return: 1
+  if: compatible_reward_lookup(db,"123","456","christmas-2026","2026-12-02") != "New native gift"
+    return: 1
+  call: ow_sys_sqlite_close(db)
+  print: "OWCORD_NATIVE_PHASE2_PASS"
