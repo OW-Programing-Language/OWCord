@@ -22,16 +22,17 @@ final class GatewayIdentifyCoordinator {
     GatewayIdentifyCoordinator(int concurrency,int total,int remaining,long resetAfter,
                                LongSupplier clock) {
         if (concurrency<1 || concurrency>4096 || total<1 ||
-            remaining<0 || remaining>total || resetAfter<1000 ||
-            resetAfter>86_400_000L || clock==null)
+            remaining<0 || remaining>total || resetAfter<0 ||
+            resetAfter>Integer.MAX_VALUE || clock==null)
             throw new IllegalArgumentException("Invalid Discord Identify limits");
         this.concurrency=concurrency;
         this.total=total;
         this.remaining=remaining;
-        this.resetAfter=resetAfter;
+        // The discovery value is a countdown, not a recurring window length.
+        this.resetAfter=Math.max(86_400_000L,resetAfter);
         this.clock=clock;
         this.nextBucket=new long[concurrency];
-        this.resetAt=clock.getAsLong()+resetAfter;
+        this.resetAt=clock.getAsLong()+Math.max(1000L,resetAfter);
     }
     synchronized long reserveDelayMillis(int shardId,int shardCount) {
         if (shardCount<1 || shardId<0 || shardId>=shardCount)
