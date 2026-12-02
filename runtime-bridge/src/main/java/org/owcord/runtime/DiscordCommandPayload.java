@@ -55,8 +55,13 @@ final class DiscordCommandPayload {
                     throw new IllegalArgumentException("Invalid subcommand nesting");
                 hasBranch = true;
                 Object children = in.get("options");
-                if (!(children instanceof List<?> nested) || nested.isEmpty() || nested.size() > 25)
-                    throw new IllegalArgumentException("Subcommands/groups need 1-25 children");
+                // Discord SUB_COMMAND supports zero arguments; only a GROUP requires children.
+                if (type == 1 && !in.containsKey("options")) children = List.of();
+                if (!(children instanceof List<?> nested) || nested.size() > 25 ||
+                    (type == 2 && nested.isEmpty()))
+                    throw new IllegalArgumentException(type == 2
+                        ? "Subcommand groups need 1-25 subcommands"
+                        : "Subcommands allow 0-25 arguments");
                 for (Object nestedItem : nested) {
                     int childType = integer(object(nestedItem).get("type"), "type");
                     if (type == 2 && childType != 1)
@@ -64,7 +69,7 @@ final class DiscordCommandPayload {
                     if (type == 1 && childType <= 2)
                         throw new IllegalArgumentException("Subcommand contains only arguments");
                 }
-                item.put("options", validateOptions(nested, depth + 1));
+                if (!nested.isEmpty()) item.put("options", validateOptions(nested, depth + 1));
             } else {
                 if (depth == 1 && input.size() > 0) {
                     // Scalars are legal at the top level or inside a subcommand.
