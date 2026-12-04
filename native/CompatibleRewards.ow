@@ -50,17 +50,35 @@ fn compatible_reward_lookup(db ptr,guild string,user string,campaign string,day 
   return: reward
 
 fn compatible_reward_claim(db ptr,guild string,user string,campaign string,day string,reward string) -> int:
+  return: compatible_reward_claim_limited(db,guild,user,campaign,day,reward,0)
+
+# 1=claimed, 0=duplicate, 2=stock exhausted, -1=storage error.
+fn compatible_reward_claim_limited(db ptr,guild string,user string,campaign string,day string,reward string,limit int) -> int:
   if: reward == ""
+    return: 0-1
+  if: limit < 0
     return: 0-1
   set stamp: system_owned_text(ow_sys_utc_timestamp())
   set payload: "{\"guild_id\":" + system_json_quote(guild) + ",\"user_id\":" + system_json_quote(user) + ",\"campaign\":" + system_json_quote(campaign) + ",\"date\":" + system_json_quote(day) + ",\"reward\":" + system_json_quote(reward) + ",\"claimed_at\":" + system_json_quote(stamp) + "}"
-  set stmt: ow_sys_sqlite_prepare(db,"INSERT INTO owcord_daily_records(record_key,payload) VALUES(lower(hex(?)),?) ON CONFLICT(record_key) DO NOTHING RETURNING payload")
+  set stmt: ow_sys_sqlite_prepare(db,"INSERT INTO owcord_daily_records(record_key,payload) SELECT lower(hex(?)),? WHERE (?=0 OR (SELECT COUNT(*) FROM owcord_daily_records WHERE record_key LIKE lower(hex(?)) || '%' AND json_extract(payload,'$.reward')=?) < ?) ON CONFLICT(record_key) DO NOTHING RETURNING payload")
   if: stmt == native_null()
     return: 0-1
   if: ow_sys_sqlite_bind_text(stmt,1,compatible_reward_key(guild,user,campaign,day)) != 0
     call: ow_sys_sqlite_finalize(stmt)
     return: 0-1
   if: ow_sys_sqlite_bind_text(stmt,2,payload) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  if: ow_sys_sqlite_bind_int(stmt,3,limit) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  if: ow_sys_sqlite_bind_text(stmt,4,"claims/" + guild + "/" + campaign + "/") != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  if: ow_sys_sqlite_bind_text(stmt,5,reward) != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  if: ow_sys_sqlite_bind_int(stmt,6,limit) != 0
     call: ow_sys_sqlite_finalize(stmt)
     return: 0-1
   set status: ow_sys_sqlite_step(stmt)
@@ -74,5 +92,8 @@ fn compatible_reward_claim(db ptr,guild string,user string,campaign string,day s
   set finish: ow_sys_sqlite_finalize(stmt)
   if: status == 101
     if: finish == 0
-      return: 0
+      if: compatible_reward_lookup(db,guild,user,campaign,day) != ""
+        return: 0
+      if: limit > 0
+        return: 2
   return: 0-1
