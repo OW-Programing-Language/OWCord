@@ -62,6 +62,25 @@ final class JdbcDailyRewardStorage implements DailyRewardStorage {
         if (existing == null) throw new IllegalStateException("Daily SQL reservation conflict without record");
         return new Reservation(false, existing);
     }
+    @Override public boolean supportsLimitedStock() { return dialect.equals("sqlite"); }
+
+    @Override public Reservation reserveLimited(String recordKey, String json, String prefix, String reward, int limit) {
+        if (!supportsLimitedStock()) throw new UnsupportedOperationException("Limited stock requires SQLite storage");
+        if (limit < 1) throw new IllegalArgumentException("Invalid stock limit");
+        // A single SQLite write statement serializes the availability check and insert.
+        // Count existing immutable claims, including ones from older releases.
+        String sql = "INSERT INTO owcord_daily_records(record_key,payload) SELECT ?,? WHERE " +
+            "(SELECT COUNT(*) FROM owcord_daily_records WHERE record_key LIKE ? AND json_extract(payload,'$.reward')=?) < ? " +
+            "ON CONFLICT(record_key) DO NOTHING";
+        try (Connection c = connect(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1,key(recordKey)); s.setString(2,json);
+            s.setString(3,key(prefix)+"%"); s.setString(4,reward); s.setInt(5,limit);
+            if (s.executeUpdate()==1) return new Reservation(true,json);
+        } catch (SQLException e) { throw failure("limited reserve",e); }
+        String existing = get(recordKey);
+        return existing == null ? null : new Reservation(false,existing);
+    }
+
     @Override public String get(String key) {
         try (Connection c = connect(); PreparedStatement s = c.prepareStatement(
                 "SELECT payload FROM owcord_daily_records WHERE record_key = ?")) {

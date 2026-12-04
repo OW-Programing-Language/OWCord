@@ -12,6 +12,11 @@ import java.util.List;
 public interface DailyRewardStorage extends AutoCloseable {
     record Reservation(boolean inserted, String json) {}
     Reservation reserve(String key, String json);
+    /** Null denotes exhausted stock; existing daily claims still win over exhaustion. */
+    default Reservation reserveLimited(String key, String json, String prefix, String reward, int limit) {
+        throw new UnsupportedOperationException("Limited stock requires SQLite storage");
+    }
+    default boolean supportsLimitedStock() { return false; }
     /** Returns null only when absent. Storage failures must throw. */
     String get(String key);
     /** Inclusive date range, sorted ascending. */

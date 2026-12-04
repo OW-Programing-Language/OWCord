@@ -53,6 +53,12 @@ final class DailyRewards {
     }
     Map<String, Object> claim(String guild, String user, String campaign, String zone,
                               String start, String end, String reward) {
+        return claimLimited(guild,user,campaign,zone,start,end,reward,0);
+    }
+    boolean supportsLimitedStock() { return storage.supportsLimitedStock(); }
+    Map<String,Object> claimLimited(String guild,String user,String campaign,String zone,
+                                    String start,String end,String reward,int limit) {
+        if (limit < 0) throw new IllegalArgumentException("Invalid stock limit");
         id(guild); id(user); scope(campaign);
         LocalDate first = date(start), last = date(end);
         validateRange(first, last);
@@ -65,7 +71,12 @@ final class DailyRewards {
         Map<String, Object> record = Map.of("guild_id", guild, "user_id", user,
             "campaign", campaign, "date", day.toString(), "reward", reward,
             "claimed_at", n.toInstant().toString());
-        return reserve(claimPrefix(guild, user, campaign) + day, record, "claimed", "duplicate");
+        String key = claimPrefix(guild,user,campaign) + day;
+        if (limit == 0) return reserve(key,record,"claimed","duplicate");
+        DailyRewardStorage.Reservation reservation = storage.reserveLimited(key,Json.write(record),
+            "claims/"+guild+"/"+campaign+"/",reward,limit);
+        if (reservation == null) return Map.of("status","exhausted","date",day.toString());
+        return result(reservation.inserted()?"claimed":"duplicate",decode(reservation.json()));
     }
     Map<String, Object> lookup(String guild, String user, String campaign, String day) {
         Map<String, Object> record = decode(storage.get(claimPrefix(guild, user, campaign) + date(day)));

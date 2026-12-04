@@ -48,5 +48,13 @@ main:
     return: 1
   if: compatible_reward_lookup(db,"123","456","christmas-2026","2026-12-02") != "New native gift"
     return: 1
+  if: compatible_reward_claim_limited(db,"123","100","christmas-2026","2026-12-03","Existing JVM gift",2) != 1
+    call: ow_sys_fail("Limited stock reservation failed")
+  if: compatible_reward_claim_limited(db,"123","101","christmas-2026","2026-12-03","Existing JVM gift",2) != 2
+    call: ow_sys_fail("Stock cap exceeded")
+  if: compatible_reward_claim_limited(db,"123","100","christmas-2026","2026-12-03","Existing JVM gift",2) != 0
+    call: ow_sys_fail("Duplicate must not consume stock")
+  if: compatible_reward_claim_limited(db,"123","101","christmas-2026","2026-12-03","Other gift",1) != 1
+    call: ow_sys_fail("Exhausted stock blocked fallback")
   call: ow_sys_sqlite_close(db)
   print: "OWCORD_NATIVE_PHASE2_PASS"

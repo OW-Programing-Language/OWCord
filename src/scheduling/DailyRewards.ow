@@ -9,6 +9,12 @@ class DailyRewards:
   fn claim(guild_id, user_id, campaign, zone, start_date, end_date, reward):
     return: json_parse(extension("owcord.daily.claim", guild_id, user_id, campaign, zone, start_date, end_date, reward))
 
+  fn supports_stock():
+    return: extension("owcord.daily.supports_stock")
+
+  fn claim_limited(guild_id, user_id, campaign, zone, start_date, end_date, reward, limit):
+    return: json_parse(extension("owcord.daily.claim_limited", guild_id, user_id, campaign, zone, start_date, end_date, reward, limit))
+
   fn lookup(guild_id, user_id, campaign, date):
     return: json_parse(extension("owcord.daily.lookup", guild_id, user_id, campaign, date))
 

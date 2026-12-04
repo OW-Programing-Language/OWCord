@@ -47,6 +47,37 @@ class DailyRewardStorageTest {
         contract(env);
     }
 
+    @Test void limitedStockCountsOldClaimsAndSerializesConcurrentWinners() throws Exception {
+        Map<String,String> env=Map.of("OWCORD_DATA_DIR",root.toString(),"OWCORD_STORAGE","sqlite");
+        Clock clock=Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"),ZoneOffset.UTC);
+        try(var first=DailyRewardStorageFactory.open(env);var second=DailyRewardStorageFactory.open(env)) {
+            DailyRewards a=new DailyRewards(first,clock), b=new DailyRewards(second,clock);
+            assertTrue(a.supportsLimitedStock());
+            assertEquals("claimed",a.claim("123","1","christmas","UTC","2026-12-01","2026-12-24","Server").get("status"));
+            ExecutorService pool=Executors.newFixedThreadPool(8);
+            try {
+                List<Callable<Map<String,Object>>> tasks=new ArrayList<>();
+                for(int i=2;i<=20;i++){
+                    String user=Integer.toString(i);
+                    DailyRewards api=i%2==0?a:b;
+                    tasks.add(()->api.claimLimited("123",user,"christmas","UTC","2026-12-01","2026-12-24","Server",3));
+                }
+                List<Map<String,Object>> results=new ArrayList<>();
+                for(var future:pool.invokeAll(tasks))results.add(future.get());
+                assertEquals(2,results.stream().filter(v->v.get("status").equals("claimed")).count());
+                assertEquals(17,results.stream().filter(v->v.get("status").equals("exhausted")).count());
+            }finally{pool.shutdownNow();}
+            assertEquals("duplicate",a.claimLimited("123","1","christmas","UTC","2026-12-01","2026-12-24","Server",3).get("status"));
+            assertEquals("claimed",a.claimLimited("123","100","christmas","UTC","2026-12-01","2026-12-24","Other",1).get("status"));
+            assertEquals("claimed",a.claimLimited("999","1","christmas","UTC","2026-12-01","2026-12-24","Server",3).get("status"));
+        }
+        try(var reopened=DailyRewardStorageFactory.open(env)){
+            DailyRewards a=new DailyRewards(reopened,Clock.offset(clock,Duration.ofDays(1)));
+            assertEquals("exhausted",a.claimLimited("123","99","christmas","UTC","2026-12-01","2026-12-24","Server",3).get("status"));
+            assertEquals("claimed",a.claim("123","99","christmas","UTC","2026-12-01","2026-12-24","Fallback").get("status"));
+        }
+    }
+
     private void contract(Map<String,String> env) throws Exception {
         String campaign = "test-" + UUID.randomUUID();
         Clock clock = Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"), ZoneOffset.UTC);
