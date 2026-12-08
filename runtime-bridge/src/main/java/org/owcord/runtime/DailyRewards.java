@@ -78,6 +78,19 @@ final class DailyRewards {
         if (reservation == null) return Map.of("status","exhausted","date",day.toString());
         return result(reservation.inserted()?"claimed":"duplicate",decode(reservation.json()));
     }
+    Map<String,Object> settleLimited(String guild, String campaign, String zone, String deadline,
+                                     String reward, int limit) {
+        id(guild); scope(campaign);
+        LocalDate cutoff = date(deadline);
+        if (limit < 1 || reward.isBlank() || reward.length() > 1000)
+            throw new IllegalArgumentException("Invalid guaranteed reward");
+        ZonedDateTime n = now(zone);
+        if (!n.toLocalDate().isAfter(cutoff))
+            return Map.of("status", "not_due");
+        String payload = storage.settleLimited("claims/"+guild+"/"+campaign+"/",guild,campaign,
+            cutoff.toString(),reward,limit,n.toInstant().toString(),n.toLocalDate().toString());
+        return payload == null ? Map.of("status","none") : result("awarded",decode(payload));
+    }
     Map<String, Object> lookup(String guild, String user, String campaign, String day) {
         Map<String, Object> record = decode(storage.get(claimPrefix(guild, user, campaign) + date(day)));
         return record == null ? Map.of("status", "missing") : result("found", record);

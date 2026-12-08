@@ -15,6 +15,9 @@ class DailyRewards:
   fn claim_limited(guild_id, user_id, campaign, zone, start_date, end_date, reward, limit):
     return: json_parse(extension("owcord.daily.claim_limited", guild_id, user_id, campaign, zone, start_date, end_date, reward, limit))
 
+  fn settle_limited(guild_id, campaign, zone, deadline, reward, limit):
+    return: json_parse(extension("owcord.daily.settle_limited", guild_id, campaign, zone, deadline, reward, limit))
+
   fn lookup(guild_id, user_id, campaign, date):
     return: json_parse(extension("owcord.daily.lookup", guild_id, user_id, campaign, date))
 

@@ -16,6 +16,12 @@ public interface DailyRewardStorage extends AutoCloseable {
     default Reservation reserveLimited(String key, String json, String prefix, String reward, int limit) {
         throw new UnsupportedOperationException("Limited stock requires SQLite storage");
     }
+    /** Atomically award one remaining unit to a past participant after the inclusive deadline.
+     * Null means no stock or no eligible participant. Bonus records share the ordinary stock scope. */
+    default String settleLimited(String prefix, String guild, String campaign, String deadline,
+                                 String reward, int limit, String stamp, String asOf) {
+        throw new UnsupportedOperationException("Deadline settlement requires SQLite storage");
+    }
     default boolean supportsLimitedStock() { return false; }
     /** Returns null only when absent. Storage failures must throw. */
     String get(String key);

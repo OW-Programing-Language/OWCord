@@ -42,7 +42,7 @@ public final class OWCordExtension implements RuntimeExtension {
         "owcord.gateway.shard_config", "owcord.gateway.shard_status",
         "owcord.rest.metrics", "owcord.rest.last_error",
         "owcord.daily.calendar", "owcord.daily.claim", "owcord.daily.lookup",
-        "owcord.daily.history", "owcord.daily.due", "owcord.daily.claim_limited", "owcord.daily.supports_stock");
+        "owcord.daily.history", "owcord.daily.due", "owcord.daily.claim_limited", "owcord.daily.supports_stock", "owcord.daily.settle_limited");
     private DailyRewards daily;
     private DailyRewards daily() {
         if (daily == null) daily = new DailyRewards(DailyRewardStorageFactory.open(System.getenv()), Clock.systemUTC());
@@ -90,7 +90,7 @@ public final class OWCordExtension implements RuntimeExtension {
             case "owcord.daily.calendar" -> 1;
             case "owcord.daily.lookup" -> 4;
             case "owcord.daily.history" -> 5;
-            case "owcord.daily.due" -> 6;
+            case "owcord.daily.due", "owcord.daily.settle_limited" -> 6;
             case "owcord.daily.claim" -> 7;
             case "owcord.daily.claim_limited" -> 8;
             default -> 0;
@@ -127,6 +127,8 @@ public final class OWCordExtension implements RuntimeExtension {
             case "owcord.daily.supports_stock" -> daily().supportsLimitedStock() ? 1 : 0;
             case "owcord.daily.claim_limited" -> Json.write(daily().claimLimited(arg(args,0),arg(args,1),
                 arg(args,2),arg(args,3),arg(args,4),arg(args,5),arg(args,6),intArg(args,7)));
+            case "owcord.daily.settle_limited" -> Json.write(daily().settleLimited(arg(args,0),arg(args,1),
+                arg(args,2),arg(args,3),arg(args,4),intArg(args,5)));
             case "owcord.daily.lookup" -> Json.write(daily().lookup(arg(args, 0), arg(args, 1),
                 arg(args, 2), arg(args, 3)));
             case "owcord.daily.history" -> Json.write(daily().history(arg(args, 0), arg(args, 1),
