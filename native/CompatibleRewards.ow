@@ -97,3 +97,61 @@ fn compatible_reward_claim_limited(db ptr,guild string,user string,campaign stri
       if: limit > 0
         return: 2
   return: 0-1
+
+# 1=awarded, 0=no stock/no eligible participant/not due, -1=storage error.
+# Identical atomic statement and record format to the JVM SQLite provider.
+fn compatible_reward_settle(db ptr,guild string,campaign string,deadline string,reward string,limit int,asof string) -> int:
+  if: limit < 1
+    return: 0-1
+  if: reward == ""
+    return: 0-1
+  set stamp: system_owned_text(ow_sys_utc_timestamp())
+  set stmt: ow_sys_sqlite_prepare(db,"WITH params(prefix,guild,campaign,deadline,reward,qty,stamp,asof) AS (VALUES(?,?,?,?,?,?,?,?)), records AS (SELECT payload FROM owcord_daily_records,params WHERE record_key LIKE lower(hex(prefix)) || '%'), stock AS (SELECT count(*) AS used FROM records,params WHERE json_extract(payload,'$.reward')=reward), participants AS (SELECT json_extract(payload,'$.user_id') AS uid,SUM(CASE WHEN json_extract(payload,'$.reward')=reward THEN 1 ELSE 0 END) AS wins FROM records,params WHERE json_extract(payload,'$.date')<=deadline GROUP BY uid HAVING SUM(CASE WHEN COALESCE(json_extract(payload,'$.bonus'),0)=0 THEN 1 ELSE 0 END)>0 ORDER BY wins,random() LIMIT 1) INSERT INTO owcord_daily_records(record_key,payload) SELECT lower(hex(prefix || uid || '/' || deadline || '~bonus~' || hex(reward) || '/' || (used+1))),json_object('guild_id',guild,'user_id',uid,'campaign',campaign,'date',deadline,'reward',reward,'claimed_at',stamp,'bonus',json('true')) FROM params,stock,participants WHERE used<qty AND asof>deadline ON CONFLICT(record_key) DO NOTHING RETURNING payload")
+  if: stmt == native_null()
+    return: 0-1
+  set bound: ow_sys_sqlite_bind_text(stmt,1,"claims/"+guild+"/"+campaign+"/")
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,2,guild)
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,3,campaign)
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,4,deadline)
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,5,reward)
+  set bound: bound+ow_sys_sqlite_bind_int(stmt,6,limit)
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,7,stamp)
+  set bound: bound+ow_sys_sqlite_bind_text(stmt,8,asof)
+  if: bound != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    return: 0-1
+  set status: ow_sys_sqlite_step(stmt)
+  if: status == 100
+    set end: ow_sys_sqlite_step(stmt)
+    set finish: ow_sys_sqlite_finalize(stmt)
+    if: end == 101
+      if: finish == 0
+        return: 1
+    return: 0-1
+  set finish: ow_sys_sqlite_finalize(stmt)
+  if: status == 101
+    if: finish == 0
+      return: 0
+  return: 0-1
+
+# Bonus inventory does not mark a regular calendar door as collected.
+fn compatible_reward_bonus_inventory(db ptr,guild string,user string,campaign string) -> string:
+  set stmt: ow_sys_sqlite_prepare(db,"SELECT json_extract(payload,'$.date'),json_extract(payload,'$.reward') FROM owcord_daily_records WHERE record_key LIKE lower(hex(?)) || '%' AND json_extract(payload,'$.bonus')=1 ORDER BY record_key")
+  if: stmt == native_null()
+    call: ow_sys_fail("Bonus inventory prepare failed")
+    return: ""
+  if: ow_sys_sqlite_bind_text(stmt,1,"claims/"+guild+"/"+campaign+"/"+user+"/") != 0
+    call: ow_sys_sqlite_finalize(stmt)
+    call: ow_sys_fail("Bonus inventory bind failed")
+    return: ""
+  set body: ""
+  set status: ow_sys_sqlite_step(stmt)
+  while: status == 100
+    set date: system_text(ow_sys_sqlite_text(stmt,0))
+    set prize: system_text(ow_sys_sqlite_text(stmt,1))
+    set body: body+"\n"+date+" — "+prize+" (guaranteed draw)"
+    set status: ow_sys_sqlite_step(stmt)
+  call: ow_sys_sqlite_finalize(stmt)
+  if: status != 101
+    call: ow_sys_fail("Bonus inventory read failed")
+  return: body

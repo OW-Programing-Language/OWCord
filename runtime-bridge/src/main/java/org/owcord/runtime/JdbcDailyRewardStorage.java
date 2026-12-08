@@ -81,6 +81,25 @@ final class JdbcDailyRewardStorage implements DailyRewardStorage {
         return existing == null ? null : new Reservation(false,existing);
     }
 
+    @Override public String settleLimited(String prefix, String guild, String campaign, String deadline,
+                                         String reward, int limit, String stamp, String asOf) {
+        if (!supportsLimitedStock()) throw new UnsupportedOperationException("Deadline settlement requires SQLite");
+        if (limit < 1) throw new IllegalArgumentException("Invalid stock limit");
+        // A single SQLite write chooses a participant and consumes one unit, including legacy wins.
+        // Prefer participants with fewer wins of this prize; randomize ties.
+        String sql = "WITH params(prefix,guild,campaign,deadline,reward,qty,stamp,asof) AS (VALUES(?,?,?,?,?,?,?,?)), records AS (SELECT payload FROM owcord_daily_records,params WHERE record_key LIKE lower(hex(prefix)) || '%'), stock AS (SELECT count(*) AS used FROM records,params WHERE json_extract(payload,'$.reward')=reward), participants AS (SELECT json_extract(payload,'$.user_id') AS uid,SUM(CASE WHEN json_extract(payload,'$.reward')=reward THEN 1 ELSE 0 END) AS wins FROM records,params WHERE json_extract(payload,'$.date')<=deadline GROUP BY uid HAVING SUM(CASE WHEN COALESCE(json_extract(payload,'$.bonus'),0)=0 THEN 1 ELSE 0 END)>0 ORDER BY wins,random() LIMIT 1) INSERT INTO owcord_daily_records(record_key,payload) SELECT lower(hex(prefix || uid || '/' || deadline || '~bonus~' || hex(reward) || '/' || (used+1))),json_object('guild_id',guild,'user_id',uid,'campaign',campaign,'date',deadline,'reward',reward,'claimed_at',stamp,'bonus',json('true')) FROM params,stock,participants WHERE used<qty AND asof>deadline ON CONFLICT(record_key) DO NOTHING RETURNING payload";
+        try (Connection c = connect(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1,prefix); s.setString(2,guild); s.setString(3,campaign);
+            s.setString(4,deadline); s.setString(5,reward); s.setInt(6,limit);
+            s.setString(7,stamp); s.setString(8,asOf);
+            try (ResultSet rows = s.executeQuery()) {
+                String result = rows.next() ? rows.getString(1) : null;
+                if (rows.next()) throw new IllegalStateException("Unexpected multiple settlement records");
+                return result;
+            }
+        } catch (SQLException e) { throw failure("deadline settlement",e); }
+    }
+
     @Override public String get(String key) {
         try (Connection c = connect(); PreparedStatement s = c.prepareStatement(
                 "SELECT payload FROM owcord_daily_records WHERE record_key = ?")) {
@@ -94,7 +113,7 @@ final class JdbcDailyRewardStorage implements DailyRewardStorage {
         try (Connection c = connect(); PreparedStatement s = c.prepareStatement(
                 "SELECT payload FROM owcord_daily_records WHERE record_key >= ? AND record_key <= ? ORDER BY record_key")) {
             s.setString(1, key(prefix + first));
-            s.setString(2, key(prefix + last));
+            s.setString(2, key(prefix + last) + (dialect.equals("sqlite") ? "ff" : ""));
             List<String> result = new ArrayList<>();
             try (ResultSet rows = s.executeQuery()) {
                 while (rows.next()) result.add(rows.getString(1));

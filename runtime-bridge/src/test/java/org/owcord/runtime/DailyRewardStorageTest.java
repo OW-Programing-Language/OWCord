@@ -78,6 +78,43 @@ class DailyRewardStorageTest {
         }
     }
 
+    @Test void deadlineSettlementIsAtomicAndIncludesExistingStock() throws Exception {
+        Map<String,String> env=Map.of("OWCORD_DATA_DIR",root.toString(),"OWCORD_STORAGE","sqlite");
+        Clock first=Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"),ZoneOffset.UTC);
+        Clock cutoff=Clock.fixed(Instant.parse("2026-12-12T22:59:59Z"),ZoneOffset.UTC);
+        Clock after=Clock.fixed(Instant.parse("2026-12-12T23:00:00Z"),ZoneOffset.UTC);
+        try(var store=DailyRewardStorageFactory.open(env);var second=DailyRewardStorageFactory.open(env)) {
+            DailyRewards a=new DailyRewards(store,first);
+            a.claim("123","1","christmas","Europe/Paris","2026-12-01","2026-12-31","Prize");
+            a.claim("123","2","christmas","Europe/Paris","2026-12-01","2026-12-31","Other");
+            a.claim("999","3","christmas","Europe/Paris","2026-12-01","2026-12-31","Other");
+            assertEquals("not_due",new DailyRewards(store,cutoff).settleLimited("123","christmas","Europe/Paris","2026-12-12","Prize",2).get("status"));
+            DailyRewards b=new DailyRewards(store,after), c=new DailyRewards(second,after);
+            b.claim("123","4","christmas","Europe/Paris","2026-12-01","2026-12-31","Other");
+            ExecutorService pool=Executors.newFixedThreadPool(8);
+            try {
+                List<Callable<Map<String,Object>>> tasks=new ArrayList<>();
+                for(int i=0;i<20;i++){
+                    DailyRewards api=i%2==0?b:c;
+                    tasks.add(()->api.settleLimited("123","christmas","Europe/Paris","2026-12-12","Prize",2));
+                }
+                List<Map<String,Object>> results=new ArrayList<>();
+                for(var future:pool.invokeAll(tasks))results.add(future.get());
+                assertEquals(1,results.stream().filter(v->"awarded".equals(v.get("status"))).count());
+                assertEquals("2",results.stream().filter(v->"awarded".equals(v.get("status"))).findFirst().orElseThrow().get("user_id"));
+            }finally{pool.shutdownNow();}
+            assertEquals("missing",b.lookup("123","2","christmas","2026-12-12").get("status"));
+            var history=b.history("123","2","christmas","2026-12-01","2026-12-12");
+            assertEquals(2,history.size());
+            assertEquals(Boolean.TRUE,history.get(1).get("bonus"));
+            assertEquals("exhausted",b.claimLimited("123","5","christmas","Europe/Paris","2026-12-01","2026-12-31","Prize",2).get("status"));
+            assertEquals("none",b.settleLimited("111","christmas","Europe/Paris","2026-12-12","Prize",2).get("status"));
+        }
+        try(var reopened=DailyRewardStorageFactory.open(env)) {
+            assertEquals("none",new DailyRewards(reopened,after).settleLimited("123","christmas","Europe/Paris","2026-12-12","Prize",2).get("status"));
+        }
+    }
+
     private void contract(Map<String,String> env) throws Exception {
         String campaign = "test-" + UUID.randomUUID();
         Clock clock = Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"), ZoneOffset.UTC);
