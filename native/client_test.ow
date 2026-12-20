@@ -110,7 +110,11 @@ fn test_cache() -> int:
   call: mock_dispatch("CHANNEL_DELETE", "{\"id\":\"30\",\"guild_id\":\"1\"}")
   call: mock_dispatch("GUILD_MEMBER_ADD", "{\"guild_id\":\"1\",\"user\":{\"id\":\"55\"}}")
   call: mock_dispatch("VOICE_STATE_UPDATE", "{\"guild_id\":\"1\",\"user_id\":\"8\",\"channel_id\":null}")
+  call: mock_dispatch("GUILD_EMOJIS_UPDATE", "{\"guild_id\":\"1\",\"emojis\":[{\"id\":\"60\",\"name\":\"wave\"}]}")
   call: mock_settle()
+  call: mock_same(json_string(json_item(json_get(discord_guild("1"), "emojis"), 0), "name"), "wave", "emoji cache")
+  call: discord_set_permission("30", "8", 1, "1024", "0")
+  call: mock_same(json_string(mock_find("PUT /channels/30/permissions/8"), "body"), "{\"id\":\"8\",\"type\":1,\"allow\":\"1024\",\"deny\":\"0\"}", "permission body")
   call: mock_check(discord_channel("30") == native_null() and discord_voice("1", "8") == native_null(), "cache removal")
   call: mock_check(json_number(discord_guild("1"), "member_count") == 4, "member count")
   return: 0
