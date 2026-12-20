@@ -179,7 +179,32 @@ fn discord_data(reply ptr) -> ptr:
 fn discord_error(reply ptr) -> string:
   if: http_status(reply) == 0
     return: http_error(reply)
-  return: "HTTP " + http_status(reply) + ", " + http_body(reply)
+  return: "HTTP " + http_status(reply) + discord_reason(http_status(reply)) + ", " + http_body(reply)
+
+fn discord_reason(status int) -> string:
+  switch: status
+    case 400:
+      return: " Bad Request"
+    case 401:
+      return: " Unauthorized"
+    case 403:
+      return: " Forbidden"
+    case 404:
+      return: " Not Found"
+    case 405:
+      return: " Method Not Allowed"
+    case 429:
+      return: " Too Many Requests"
+    case 500:
+      return: " Internal Server Error"
+    case 502:
+      return: " Bad Gateway"
+    case 503:
+      return: " Service Unavailable"
+    case 504:
+      return: " Gateway Timeout"
+    default:
+      return: ""
 
 # ---- messages, channels, guilds, members ----
 
@@ -408,6 +433,28 @@ fn discord_user(event ptr) -> ptr:
   if: user == native_null()
     set user: json_get(event, "user")
   return: user
+
+# Picture URL of a user object; size is a power of two, 0 for the original.
+fn discord_avatar(user ptr, size int) -> string:
+  set hash: json_string(user, "avatar")
+  set url: "https://cdn.discordapp.com/"
+  if: hash == ""
+    set index: 0
+    set tag: json_string(user, "discriminator")
+    if: tag == "0" or tag == ""
+      set index: id_part(json_string(user, "id"), 22, 6)
+    else:
+      set index: mod(text_to_int(tag), 5)
+    set url: url + "embed/avatars/" + index + ".png"
+  else:
+    set url: url + "avatars/" + json_string(user, "id") + "/" + hash
+    if: text_find(hash, "a_", 0) == 0
+      set url: url + ".gif"
+    else:
+      set url: url + ".png"
+  if: size > 0
+    set url: url + "?size=" + size
+  return: url
 
 fn discord_custom_id(event ptr) -> string:
   return: json_string(json_get(event, "data"), "custom_id")

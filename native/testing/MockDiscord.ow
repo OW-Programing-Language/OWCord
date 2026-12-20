@@ -27,7 +27,9 @@ fn mock_same(actual string, expected string, what string) -> int:
     return: 1
   return: mock_check(0, what + "\n  expected " + expected + "\n  got      " + actual)
 
-# Points the client at the mock. Call after runtime_start.
+# Points the client at the mock. Call after runtime_start. Set mock_port first
+# for a fixed port; other programs can then use the mock through a TLS proxy
+# that answers for discord.com.
 fn mock_start() -> int:
   set mock_requests: json_retain(json_array())
   set mock_answers: json_retain(json_object())
@@ -109,7 +111,7 @@ fn mock_id() -> string:
   return: "9000000000000" + text_pad(mock_next_id, 5)
 
 fn mock_serve(unused int) -> int:
-  set server: http_listen("127.0.0.1", 0, 33554432)
+  set server: http_listen("127.0.0.1", mock_port, 33554432)
   set mock_port: http_listen_port(server)
   call: queue_push("mock-ready", "1")
   while: not runtime_stopping()
@@ -123,8 +125,16 @@ fn mock_serve(unused int) -> int:
     call: pool_release(mark)
   return: 0
 
+# API requests lose their version prefix; requests for any other host keep the
+# host in front, as in "POST api.stripe.com/v1/charges".
+fn mock_path(request ptr) -> string:
+  set host: request_header(request, "host")
+  if: host == "discord.com" or text_find(host, "127.0.0.1", 0) == 0
+    return: regex_replace("^/api/v\\d+", request_path(request), "")
+  return: host + request_path(request)
+
 fn mock_rest(request ptr) -> int:
-  set path: request_path(request)
+  set path: mock_path(request)
   set full: path
   if: request_query(request) != ""
     set full: path + "?" + request_query(request)
@@ -146,7 +156,7 @@ fn mock_rest(request ptr) -> int:
     if: json_flag(answer, "once")
       call: json_remove(mock_answers, route)
     return: request_reply_text(request, json_number(answer, "status"), "application/json", json_string(answer, "body"))
-  if: path == "/gateway/bot"
+  if: path == "/gateway/bot" or path == "/gateway"
     return: request_reply_text(request, 200, "application/json", "{\"url\":\"ws://127.0.0.1:" + mock_port + "\",\"session_start_limit\":{\"remaining\":1000,\"reset_after\":0}}")
   # Created objects come back with an id, as Discord does.
   set method: request_method(request)

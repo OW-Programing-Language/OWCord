@@ -53,7 +53,7 @@ fn test_rest() -> int:
   call: mock_same(json_string(upload, "body"), "{\"content\":\"with file\"}", "upload payload")
   call: mock_check(text_find(json_string(upload, "multipart"), "file body", 0) > 0, "upload content")
   call: mock_check(discord_fetch_guild("404") == native_null(), "missing guild")
-  call: mock_same(discord_error(discord_call("GET", "/guilds/404", native_null())), "HTTP 404, {\"message\":\"Unknown\",\"code\":10000}", "error text")
+  call: mock_same(discord_error(discord_call("GET", "/guilds/404", native_null())), "HTTP 404 Not Found, {\"message\":\"Unknown\",\"code\":10000}", "error text")
   return: 0
 
 fn test_limits() -> int:
