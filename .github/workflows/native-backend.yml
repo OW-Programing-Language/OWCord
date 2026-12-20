@@ -43,7 +43,7 @@ jobs:
     steps:
       - run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git maven openjdk-21-jdk-headless clang libclang-rt-dev pkg-config libyaml-dev libcurl4-openssl-dev libssl-dev libsqlite3-dev libjson-c-dev libpcre2-dev
+          apt-get install -y --no-install-recommends ca-certificates git maven openjdk-21-jdk-headless clang libclang-rt-dev pkg-config libyaml-dev libcurl4-openssl-dev libssl-dev libsqlite3-dev libjson-c-dev libpcre2-dev libsodium-dev
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
@@ -57,3 +57,7 @@ jobs:
           clang -g -O1 -Wno-override-module -fsanitize=${{ matrix.sanitizer }} /tmp/client.ll .build/ow-lang/native-system/ow_runtime*.c .build/ow-lang/native-system/ow_system*.c \
             $(pkg-config --cflags --libs yaml-0.1 libcurl openssl sqlite3 json-c libpcre2-8) -lm -lpthread -o /tmp/client
           timeout 120 /tmp/client
+          java -jar .build/ow-lang/target/OwIDE.jar llvm native/voice_test.ow /tmp/voice.ll
+          clang -g -O1 -Wno-override-module -DOW_VOICE -DOW_VOICE_PEER -fsanitize=${{ matrix.sanitizer }} /tmp/voice.ll .build/ow-lang/native-system/ow_runtime*.c .build/ow-lang/native-system/ow_system*.c \
+            $(pkg-config --cflags --libs yaml-0.1 libcurl openssl sqlite3 json-c libpcre2-8 libsodium) -lm -lpthread -o /tmp/voice
+          timeout 120 /tmp/voice

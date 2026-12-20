@@ -1,0 +1,195 @@
+import "DiscordVoice.ow"
+import "testing/MockVoice.ow"
+
+# Drives voice connections against the in-process mock: no token, no network.
+
+fn on_state(unused int) -> int:
+  return: voice_state_event(discord_event())
+
+fn on_server(unused int) -> int:
+  return: voice_server_event(discord_event())
+
+fn say(count int) -> int:
+  set i: 0
+  while: i < count
+    call: voice_send("1", blob_text("opus " + i))
+    set i: i + 1
+  return: 0
+
+fn wait_quiet() -> int:
+  set until: time_now() + 10.0
+  while: not voice_idle("1") and time_now() < until
+    call: task_sleep(5.0)
+  return: task_sleep(50.0)
+
+fn wait_status(status string) -> int:
+  set until: time_now() + 8.0
+  while: voice_status("1") != status and time_now() < until
+    call: task_sleep(5.0)
+  return: mock_same(voice_status("1"), status, "voice status")
+
+# Waits until the mock got this many requests of a kind.
+fn wait_count(pattern string, count int) -> int:
+  set until: time_now() + 5.0
+  while: mock_count(pattern) < count and time_now() < until
+    call: task_sleep(5.0)
+  return: mock_check(mock_count(pattern) == count, pattern + " should come " + count + " times, came " + mock_count(pattern))
+
+fn report_has(key string, value int) -> int:
+  set report: voice_peer_report(mock_voice_peer)
+  return: mock_check(json_number(report, key) == value, key + " should be " + value + ": " + json_write(report, 0))
+
+fn fresh() -> int:
+  call: mock_clear()
+  return: voice_peer_clear(mock_voice_peer)
+
+fn test_audio() -> int:
+  call: fresh()
+  call: mock_same(voice_join("1", "40", 0, 0, 5.0), "", "join")
+  call: mock_same(json_string(mock_find("GATEWAY 4"), "body"), "{\"guild_id\":\"1\",\"channel_id\":\"40\",\"self_mute\":false,\"self_deaf\":false}", "join request")
+  call: mock_same(json_string(mock_find("VOICE 0"), "body"), "{\"server_id\":\"1\",\"user_id\":\"100\",\"session_id\":\"voice-session-1\",\"token\":\"voice-token-1\",\"max_dave_protocol_version\":1}", "identify")
+  call: mock_same(json_string(mock_find("VOICE 1"), "body"), "{\"protocol\":\"udp\",\"data\":{\"address\":\"127.0.0.1\",\"port\":\"any\",\"mode\":\"aead_aes256_gcm_rtpsize\"}}", "select protocol")
+  call: mock_check(voice_speaking("1", 1) == 0, "speaking")
+  call: say(30)
+  call: wait_quiet()
+  call: report_has("frames", 30)
+  call: report_has("bad", 0)
+  call: report_has("gaps", 0)
+  call: task_sleep(1500.0)
+  call: mock_check(mock_voice_beats >= 3 and mock_voice_bad_beats == 0, "heartbeats: " + mock_voice_beats)
+  return: mock_check(mock_voice_spoken == 1, "speaking was announced")
+
+# The server crashes or the network breaks: resume, and lose no audio.
+fn test_resume() -> int:
+  call: fresh()
+  call: say(60)
+  call: task_sleep(200.0)
+  call: mock_voice_drop(4015, "Voice server crashed")
+  call: wait_count("VOICE 7", 1)
+  call: wait_status("ready")
+  call: wait_quiet()
+  set resume: json_parse(json_string(mock_find("VOICE 7"), "body"))
+  call: mock_check(json_string(resume, "session_id") == "voice-session-1" and json_number(resume, "seq_ack") == 2, "resume: " + json_write(resume, 0))
+  call: mock_check(mock_count("VOICE 0") == 0, "no new identify")
+  call: report_has("frames", 60)
+  call: report_has("gaps", 0)
+  return: report_has("reused", 0)
+
+fn test_move() -> int:
+  # The call moves to another voice server while audio plays.
+  call: fresh()
+  call: say(40)
+  call: task_sleep(100.0)
+  call: mock_voice_server()
+  call: wait_count("VOICE 0", 1)
+  call: wait_status("ready")
+  call: wait_quiet()
+  call: report_has("frames", 40)
+  call: report_has("bad", 0)
+  # Moved to another channel: 4014, then new events.
+  call: fresh()
+  call: mock_voice_drop(4014, "Disconnected.")
+  set mock_voice_sessions: mock_voice_sessions + 1
+  call: mock_voice_state("41")
+  call: mock_voice_server()
+  call: wait_count("VOICE 0", 1)
+  call: wait_status("ready")
+  call: mock_check(text_find(json_string(mock_find("VOICE 0"), "body"), "voice-session-2", 0) > 0, "session of the new channel")
+  # Kicked from the channel.
+  call: mock_voice_drop(4014, "Disconnected.")
+  call: mock_voice_state("")
+  call: wait_status("dead")
+  call: mock_check(voice_speaking("1", 1) == -1 and voice_send("1", blob_text("x")) == -1, "nothing to speak to")
+  return: 0
+
+fn test_failures() -> int:
+  call: fresh()
+  call: json_set_int(mock_voice_options, "refuse", 4006)
+  call: json_set_text(mock_voice_options, "reason", "Session is no longer valid.")
+  call: mock_same(voice_join("1", "40", 0, 0, 5.0), "voice websocket closed, websocket: close 4006: Session is no longer valid.", "refused session")
+  call: wait_count("GATEWAY 4", 2)
+  call: mock_same(json_string(mock_find("GATEWAY 4"), "body"), "{\"guild_id\":\"1\",\"channel_id\":null,\"self_mute\":true,\"self_deaf\":true}", "leaves after a failure")
+  call: json_remove(mock_voice_options, "refuse")
+  call: json_set(mock_voice_options, "modes", json_parse("[\"xsalsa20_poly1305\"]"))
+  call: mock_same(voice_join("1", "40", 0, 0, 5.0), "unknown encryption mode: ", "no common mode")
+  call: json_set(mock_voice_options, "modes", json_parse("[\"aead_xchacha20_poly1305_rtpsize\"]"))
+  call: json_set_bool(mock_voice_options, "silent", 1)
+  call: mock_same(voice_join("1", "40", 0, 0, 0.5), "timed out waiting for the voice connection", "no answer")
+  call: json_set_bool(mock_voice_options, "silent", 0)
+  # A session that dies later ends the connection.
+  call: mock_settle()
+  call: mock_same(voice_join("1", "40", 0, 0, 5.0), "", "join again")
+  call: mock_voice_drop(4006, "")
+  call: wait_status("dead")
+  return: 0
+
+fn test_dave() -> int:
+  call: fresh()
+  call: json_set_int(mock_voice_options, "dave", 1)
+  call: mock_settle()
+  call: mock_same(voice_join("1", "40", 0, 0, 5.0), "", "join with encryption")
+  call: wait_count("VOICE 23", 2)
+  call: mock_same(json_string(mock_find("VOICE 26"), "body"), "{\"valid\":true}", "key package")
+  call: say(10)
+  call: wait_quiet()
+  call: report_has("encrypted", 10)
+  call: report_has("bad", 0)
+  # A commit: invited again, new keys.
+  call: mock_voice_commit()
+  call: wait_count("VOICE 31", 1)
+  call: wait_count("VOICE 26", 2)
+  call: wait_count("VOICE 23", 3)
+  call: mock_settle()
+  call: voice_peer_clear(mock_voice_peer)
+  call: say(10)
+  call: wait_quiet()
+  call: report_has("encrypted", 10)
+  call: report_has("bad", 0)
+  # A new epoch starts over as well.
+  call: mock_voice_epoch()
+  call: wait_count("VOICE 26", 3)
+  call: mock_settle()
+  call: voice_peer_clear(mock_voice_peer)
+  call: say(3)
+  call: wait_quiet()
+  call: report_has("encrypted", 3)
+  call: mock_voice_downgrade()
+  call: mock_settle()
+  call: voice_peer_clear(mock_voice_peer)
+  call: say(3)
+  call: wait_quiet()
+  call: report_has("plain", 3)
+  return: report_has("bad", 0)
+
+main:
+  call: runtime_start()
+  call: mock_start()
+  set mock_guilds: "[{\"id\":\"1\",\"unavailable\":true}]"
+  call: mock_voice_start("127.0.0.1:" + mock_port)
+  set voice_scheme: "ws://"
+  call: voice_start()
+  call: ow_rt_on("MOCK_SOCKET", native_callback("mock_voice_gateway"))
+  call: ow_rt_on("VOICE_STATE_UPDATE", native_callback("on_state"))
+  call: ow_rt_on("VOICE_SERVER_UPDATE", native_callback("on_server"))
+  call: discord_start("test-token", 3276799)
+  call: mock_check(discord_wait_ready(5.0), "start")
+  call: mock_dispatch("GUILD_CREATE", "{\"id\":\"1\",\"name\":\"Home\",\"channels\":[],\"roles\":[],\"voice_states\":[]}")
+  call: mock_settle()
+  call: test_audio()
+  call: test_resume()
+  call: test_move()
+  call: test_failures()
+  call: test_dave()
+  call: voice_leave("1")
+  call: mock_same(voice_status("1"), "dead", "left")
+  call: discord_stop()
+  call: runtime_stop()
+  set until: time_now() + 5.0
+  while: task_count() > 0 and time_now() < until
+    call: task_sleep(5.0)
+  call: mock_check(task_count() == 0, "tasks end")
+  if: mock_failures > 0
+    print: "failures: " + mock_failures
+    call: process_exit(1)
+  call: json_release(mock_voice_key)
+  print: "OWCORD_VOICE_PASS"
