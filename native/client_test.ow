@@ -1,0 +1,185 @@
+import "testing/MockDiscord.ow"
+
+# Drives the native client against the in-process mock: no token, no network.
+global seen_messages int: 0
+
+fn on_message(unused int) -> int:
+  set event: discord_event()
+  set seen_messages: seen_messages + 1
+  call: discord_send_text(json_string(event, "channel_id"), "got " + json_string(event, "content"))
+  return: 0
+
+fn on_command(unused int) -> int:
+  set event: discord_event()
+  call: discord_reply(event, discord_subcommand(event) + ":" + discord_option_text(event, "name", "-") + ":" + discord_option_int(event, "count", 7) + ":" + json_string(discord_user(event), "username"), 1)
+  return: 0
+
+fn on_down(unused int) -> int:
+  return: queue_push("down", task_payload())
+
+fn on_up(unused int) -> int:
+  return: queue_push("up", task_payload())
+
+fn burst(unused int) -> int:
+  call: queue_push("burst", "" + http_status(discord_send_text("77", "x")))
+  return: 0
+
+fn test_rest() -> int:
+  set message: json_object()
+  set embed: discord_embed("Title", "Text", 65280)
+  call: discord_embed_field(embed, "A", "1", 1)
+  call: discord_embed_footer(embed, "foot")
+  call: discord_embed_picture(embed, "image", "https://x/y.png")
+  call: discord_add_embed(message, embed)
+  set row: discord_row(message)
+  call: discord_button(row, 3, "Go", "go:1", "✅")
+  call: discord_button(row, 5, "Open", "https://example.com", "<:oreo:123456789012345678>")
+  set select: discord_select(discord_row(message), 3, "pick", "Choose")
+  call: discord_select_option(select, "One", "1", "first", "")
+  set sent: discord_send_message("5", message)
+  call: mock_check(discord_ok(sent) and json_string(discord_data(sent), "id") != "", "send message")
+  call: mock_same(mock_wait("^POST /channels/5/messages"), "{\"embeds\":[{\"title\":\"Title\",\"description\":\"Text\",\"color\":65280,\"fields\":[{\"name\":\"A\",\"value\":\"1\",\"inline\":true}],\"footer\":{\"text\":\"foot\"},\"image\":{\"url\":\"https://x/y.png\"}}],\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":3,\"label\":\"Go\",\"custom_id\":\"go:1\",\"emoji\":{\"name\":\"✅\"}},{\"type\":2,\"style\":5,\"label\":\"Open\",\"url\":\"https://example.com\",\"emoji\":{\"name\":\"oreo\",\"id\":\"123456789012345678\"}}]},{\"type\":1,\"components\":[{\"type\":3,\"custom_id\":\"pick\",\"placeholder\":\"Choose\",\"options\":[{\"label\":\"One\",\"value\":\"1\",\"description\":\"first\"}]}]}]}", "message JSON")
+  call: mock_same(json_string(mock_find("POST /channels/5/messages"), "authorization"), "Bot test-token", "authorization")
+  call: discord_kick("1", "2", "été: spam")
+  call: mock_same(json_string(mock_find("DELETE /guilds/1/members/2"), "reason"), "%C3%A9t%C3%A9%3A%20spam", "audit reason")
+  call: discord_react("5", "6", "👍")
+  call: mock_check(mock_find("PUT /channels/5/messages/6/reactions/%F0%9F%91%8D/@me") != native_null(), "reaction route")
+  call: discord_timeout("1", "2", 0.0)
+  call: mock_same(json_string(mock_find("PATCH /guilds/1/members/2"), "body"), "{\"communication_disabled_until\":null}", "lift timeout")
+  set files: json_array()
+  call: discord_file(files, "a.txt", "text/plain", blob_text("file body"))
+  call: discord_send_files("5", discord_message("with file"), files)
+  set upload: mock_find("POST /channels/5/messages")
+  call: mock_same(json_string(upload, "body"), "{\"content\":\"with file\"}", "upload payload")
+  call: mock_check(text_find(json_string(upload, "multipart"), "file body", 0) > 0, "upload content")
+  call: mock_check(discord_fetch_guild("404") == native_null(), "missing guild")
+  call: mock_same(discord_error(discord_call("GET", "/guilds/404", native_null())), "HTTP 404, {\"message\":\"Unknown\",\"code\":10000}", "error text")
+  return: 0
+
+fn test_limits() -> int:
+  call: mock_same(discord_route_key("GET", "/channels/123456789012345678/messages/223456789012345678?x=1"), "GET /channels/123456789012345678/messages/:id", "route key")
+  call: mock_same(discord_route_key("PUT", "/channels/1/messages/223456789012345678/reactions/a/@me"), "PUT /channels/1/messages/:id/reactions", "reaction key")
+  call: mock_same(discord_route_key("PATCH", "/webhooks/1/tok/messages/@original"), "PATCH /webhooks/1/tok/messages/:id", "webhook key")
+  call: mock_clear()
+  call: mock_answer_once("POST /channels/78/messages", 429, "{\"retry_after\":0.3,\"global\":false}")
+  set before: time_now()
+  call: mock_check(discord_ok(discord_send_text("78", "again")), "retry after 429")
+  call: mock_check(time_now() - before >= 0.3 and mock_count("POST /channels/78/") == 2, "429 wait")
+  # A learned limit holds every task back until the window resets.
+  set entry: json_object()
+  call: json_set_int(entry, "left", 2)
+  call: json_set_float(entry, "until", time_now() + 0.5)
+  call: json_set(discord_limits, "POST /channels/77/messages", entry)
+  set before: time_now()
+  set i: 0
+  while: i < 4
+    call: ow_rt_spawn(native_callback("burst"), "")
+    set i: i + 1
+  call: queue_pop("burst", 3000.0)
+  call: queue_pop("burst", 3000.0)
+  call: mock_check(time_now() - before < 0.4, "two fit the window")
+  call: queue_pop("burst", 3000.0)
+  call: queue_pop("burst", 3000.0)
+  call: mock_check(time_now() - before >= 0.45, "the rest wait for the reset")
+  call: mock_clear()
+  call: mock_answer("POST /channels/79/messages", 500, "{}")
+  call: discord_send_text("79", "once")
+  call: mock_check(mock_count("POST /channels/79/") == 1, "a failed send is not repeated")
+  call: mock_answer_once("GET /channels/79", 502, "{}")
+  call: discord_call("GET", "/channels/79", native_null())
+  call: mock_check(mock_count("GET /channels/79") == 2, "a failed read is repeated")
+  return: 0
+
+fn test_cache() -> int:
+  call: mock_dispatch("GUILD_CREATE", "{\"id\":\"1\",\"name\":\"Home\",\"owner_id\":\"9\",\"member_count\":3,\"members\":[{\"user\":{\"id\":\"9\"}}],\"presences\":[{}],\"roles\":[{\"id\":\"1\",\"name\":\"@everyone\",\"permissions\":\"1024\"},{\"id\":\"20\",\"name\":\"Mod\",\"permissions\":\"4\"},{\"id\":\"21\",\"name\":\"Admin\",\"permissions\":\"8\"}],\"channels\":[{\"id\":\"30\",\"name\":\"general\",\"permission_overwrites\":[{\"id\":\"1\",\"type\":0,\"allow\":\"0\",\"deny\":\"1024\"},{\"id\":\"20\",\"type\":0,\"allow\":\"1024\",\"deny\":\"0\"},{\"id\":\"8\",\"type\":1,\"allow\":\"2048\",\"deny\":\"4\"}]}],\"threads\":[{\"id\":\"31\",\"parent_id\":\"30\",\"thread_metadata\":{}}],\"voice_states\":[{\"user_id\":\"8\",\"channel_id\":\"40\"}]}")
+  set until: time_now() + 2.0
+  while: discord_guild("1") == native_null() and time_now() < until
+    call: task_sleep(5.0)
+  call: mock_same(json_string(discord_guild("1"), "name") + json_string(discord_channel("30"), "name") + json_string(discord_role("1", "20"), "name"), "HomegeneralMod", "cache")
+  call: mock_check(not json_has(discord_guild("1"), "members"), "members are not cached")
+  call: mock_same(json_string(discord_voice("1", "8"), "channel_id"), "40", "voice cache")
+  set none: json_array()
+  set mod: json_parse("[\"20\"]")
+  set admin: json_parse("[\"21\"]")
+  call: mock_same(discord_permissions("1", "30", "7", none), "0", "channel hidden from everyone")
+  call: mock_same(discord_permissions("1", "30", "7", mod), "1028", "role overwrite")
+  call: mock_same(discord_permissions("1", "31", "7", mod), "1028", "threads use their parent")
+  call: mock_same(discord_permissions("1", "30", "8", mod), "3072", "member overwrite wins")
+  call: mock_check(bits_has(discord_permissions("1", "30", "7", admin), "16"), "administrator")
+  call: mock_check(bits_has(discord_permissions("1", "30", "9", none), "16"), "owner")
+  call: mock_dispatch("CHANNEL_DELETE", "{\"id\":\"30\",\"guild_id\":\"1\"}")
+  call: mock_dispatch("GUILD_MEMBER_ADD", "{\"guild_id\":\"1\",\"user\":{\"id\":\"55\"}}")
+  call: mock_dispatch("VOICE_STATE_UPDATE", "{\"guild_id\":\"1\",\"user_id\":\"8\",\"channel_id\":null}")
+  call: mock_settle()
+  call: mock_check(discord_channel("30") == native_null() and discord_voice("1", "8") == native_null(), "cache removal")
+  call: mock_check(json_number(discord_guild("1"), "member_count") == 4, "member count")
+  return: 0
+
+fn test_gateway() -> int:
+  call: mock_check(discord_wait_ready(5.0), "ready")
+  call: mock_same(queue_pop("up", 2000.0), "READY", "up event")
+  call: mock_same(discord_user_id() + discord_first_guild(), "1001", "identity")
+  call: mock_dispatch("MESSAGE_CREATE", "{\"id\":\"3\",\"channel_id\":\"70\",\"content\":\"hi é\"}")
+  call: mock_same(mock_wait("POST /channels/70/"), "{\"content\":\"got hi é\"}", "handler")
+  call: mock_dispatch("INTERACTION_CREATE", "{\"id\":\"4\",\"token\":\"tok\",\"application_id\":\"100\",\"member\":{\"user\":{\"id\":\"8\",\"username\":\"ann\"}},\"data\":{\"name\":\"x\",\"options\":[{\"name\":\"add\",\"type\":1,\"options\":[{\"name\":\"name\",\"type\":3,\"value\":\"n\"}]}]}}")
+  call: mock_same(mock_wait("POST /interactions/4/tok/callback"), "{\"type\":4,\"data\":{\"content\":\"add:n:7:ann\",\"flags\":64}}", "interaction")
+  call: discord_join_voice("1", "40", 0, 1)
+  call: mock_same(queue_pop("gateway-op", 2000.0), "{\"op\":4,\"d\":{\"guild_id\":\"1\",\"channel_id\":\"40\",\"self_mute\":false,\"self_deaf\":true}}", "voice op")
+  call: task_sleep(1000.0)
+  call: mock_check(mock_beats >= 2 and mock_identifies == 1, "heartbeats keep one session: " + mock_beats)
+
+  # A dropped connection resumes the same session and loses no state.
+  call: mock_drop(4000)
+  call: mock_same(queue_pop("down", 3000.0), "4000", "down event")
+  call: mock_same(queue_pop("up", 5000.0), "RESUMED", "resume")
+  call: mock_check(mock_resumes == 1 and mock_identifies == 1, "resumed once")
+
+  # Reconnect request (op 7) also resumes.
+  call: mock_push("{\"op\":7}")
+  call: mock_same(queue_pop("up", 5000.0), "RESUMED", "op 7")
+
+  # Discord stops acknowledging heartbeats: the client notices and reconnects.
+  set mock_silent: 1
+  call: queue_clear("down")
+  call: mock_check(queue_pop("down", 5000.0) != "", "silent connection detected")
+  set mock_silent: 0
+  call: mock_same(queue_pop("up", 5000.0), "RESUMED", "recovery from silence")
+
+  # An invalid session starts over with a new Identify.
+  call: mock_push("{\"op\":9,\"d\":false}")
+  call: mock_same(queue_pop("up", 12000.0), "READY", "new session")
+  call: mock_check(mock_identifies == 2, "identified again")
+  call: mock_dispatch("MESSAGE_CREATE", "{\"id\":\"3\",\"channel_id\":\"71\",\"content\":\"back\"}")
+  call: mock_wait("POST /channels/71/")
+
+  # Refused intents cannot be fixed by retrying.
+  call: mock_drop(4014)
+  set until: time_now() + 3.0
+  while: not discord_fatal and time_now() < until
+    call: task_sleep(10.0)
+  call: mock_check(discord_fatal == 4014, "fatal close code")
+  return: 0
+
+main:
+  call: runtime_start()
+  call: mock_start()
+  set mock_guilds: "[{\"id\":\"1\",\"unavailable\":true}]"
+  call: ow_rt_on("MESSAGE_CREATE", native_callback("on_message"))
+  call: ow_rt_on("INTERACTION_CREATE", native_callback("on_command"))
+  call: ow_rt_on("DISCORD_UP", native_callback("on_up"))
+  call: ow_rt_on("DISCORD_DOWN", native_callback("on_down"))
+  call: discord_start("test-token", 3276799)
+  call: mock_check(discord_wait_ready(5.0), "start")
+  call: test_cache()
+  call: test_rest()
+  call: test_limits()
+  call: test_gateway()
+  call: discord_stop()
+  call: mock_check(discord_running == 0, "stopped")
+  call: runtime_stop()
+  while: task_count() > 0
+    call: task_sleep(5.0)
+  if: mock_failures > 0
+    print: "failures: " + mock_failures
+    return: 1
+  print: "OWCORD_NATIVE_CLIENT_PASS"
