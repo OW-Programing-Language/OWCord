@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OW-Programing-Language/ow-lang
-          ref: 83e0dcda7e1335c992a324058a0ddfc5dc2abe7d
+          ref: 60769a57c7d0bada534962ee7bc9dde4db74f4ba
           path: .build/ow-lang
       - uses: actions/setup-java@v4
         with:
@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OW-Programing-Language/ow-lang
-          ref: 83e0dcda7e1335c992a324058a0ddfc5dc2abe7d
+          ref: 60769a57c7d0bada534962ee7bc9dde4db74f4ba
           path: .build/ow-lang
       - run: mvn -B -ntp -f .build/ow-lang/pom.xml -DskipTests package
       - run: |
