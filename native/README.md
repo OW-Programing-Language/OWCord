@@ -13,3 +13,7 @@ Build as shown in .github/workflows/native-backend.yml. WSS requires a libcurl b
 ## Phase 2 (experimental)
 
 NativeGateway.ow builds Identify/Resume/Heartbeat payloads and processes ACK, sequence, reconnect and invalid-session events. NativeInteractions.ow provides guild command registration and ephemeral callbacks. CompatibleRewards.ow implements the existing JVM SQLite record format, including atomic duplicate protection and JSON payloads; the smoke fixture reads a JVM-format record and inserts a native record. This is not a complete session supervisor, rate-limit implementation or full SDK parity. Use a copy of the database for testing; keep JVM production deployment unchanged.
+
+## Complete client
+
+Discord.ow supersedes the phase 1 and 2 adapters for new bots: supervised Gateway, REST rate limits, cache, interactions and builders. See [docs/native-client.md](../docs/native-client.md).

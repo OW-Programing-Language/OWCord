@@ -1,0 +1,1083 @@
+import "@owsystem/native-system/Runtime.ow"
+
+# Native Discord client: REST with rate limits, Gateway with resume, and a
+# guild/channel/role/voice cache. See docs/native-client.md.
+
+global discord_api string: "https://discord.com/api/v10"
+global discord_token string: ""
+global discord_intents int: 3276799
+global discord_agent string: "DiscordBot (https://github.com/OW-Programing-Language/OWCord, 1.0)"
+
+# Rate limits: route -> {left, until}; shared by every task.
+global discord_limits ptr: native_null()
+global discord_pause_until float: 0.0
+
+# Gateway state
+global discord_socket ptr: native_null()
+global discord_session string: ""
+global discord_resume_url string: ""
+global discord_sequence int: -1
+global discord_last_ack float: 0.0
+global discord_ready_flag int: 0
+global discord_connected int: 0
+global discord_stop_flag int: 0
+global discord_fatal int: 0
+global discord_running int: 0
+global discord_lost_at float: 0.0
+
+# Cache: {user, guilds: {id: guild}, order: [ids], channels: {id: guild id}}
+global discord_cache ptr: native_null()
+
+# ---- REST ----
+
+# One key per rate limit: the route with every id removed except the major
+# one (channel, guild, webhook) and without the query.
+fn discord_route_key(method string, route string) -> string:
+  set path: regex_replace("\\?.*$", route, "")
+  if: text_find(path, "/webhooks/", 0) == 0 or text_find(path, "/interactions/", 0) == 0
+    return: method + " " + regex_replace("/messages/.*$", path, "/messages/:id")
+  set path: regex_replace("^(/[a-z]+/\\d+)?(.*)$", path, "$1\n$2")
+  set major: json_as_text(json_item(text_split(path, "\n"), 0))
+  set rest: json_as_text(json_item(text_split(path, "\n"), 1))
+  set rest: regex_replace("/reactions/.*$", rest, "/reactions")
+  return: method + " " + major + regex_replace("\\d{16,}", rest, ":id")
+
+fn discord_limit_wait(key string) -> int:
+  while: true
+    set now: time_now()
+    set until: discord_pause_until
+    set entry: json_get(discord_limits, key)
+    if: json_number(entry, "left") <= 0 and json_decimal(entry, "until") > until
+      set until: json_decimal(entry, "until")
+    if: until <= now
+      # Claim a slot now, so tasks waiting together do not all send at once.
+      if: entry != native_null()
+        if: json_decimal(entry, "until") > now
+          call: json_set_int(entry, "left", json_number(entry, "left") - 1)
+      return: 0
+    set pause: (until - now) * 1000.0 + 25.0
+    if: pause > 5000.0
+      set pause: 5000.0
+    call: task_sleep(pause)
+  return: 0
+
+fn discord_limit_learn(key string, reply ptr) -> int:
+  set reset: http_header(reply, "X-RateLimit-Reset-After")
+  if: reset == ""
+    return: 0
+  if: json_size(discord_limits) > 2000
+    call: discord_limit_prune()
+  set until: time_now() + text_to_float(reset)
+  set left: text_to_int(http_header(reply, "X-RateLimit-Remaining"))
+  set entry: json_get(discord_limits, key)
+  # Answers can arrive out of order: keep the lower count within one window.
+  if: entry != native_null()
+    if: json_decimal(entry, "until") > time_now() and json_number(entry, "left") < left
+      set left: json_number(entry, "left")
+  set fresh: json_object()
+  call: json_set_int(fresh, "left", left)
+  call: json_set_float(fresh, "until", until)
+  return: json_set(discord_limits, key, fresh)
+
+fn discord_limit_prune() -> int:
+  set names: json_keys(discord_limits)
+  set i: 0
+  while: i < json_size(names)
+    set name: json_as_text(json_item(names, i))
+    if: json_decimal(json_get(discord_limits, name), "until") < time_now()
+      call: json_remove(discord_limits, name)
+    set i: i + 1
+  return: 0
+
+fn discord_send(method string, route string, headers string, body ptr, form ptr) -> ptr:
+  set options: json_object()
+  call: json_set_int(options, "timeout_ms", 30000)
+  call: json_set_int(options, "max_bytes", 33554432)
+  if: form != native_null()
+    return: http_request_form(method, discord_api + route, headers, form, options)
+  return: http_request(method, discord_api + route, headers, body, options)
+
+# Sends one request, waiting out rate limits. Retries 429 always, 5xx and lost
+# connections only for methods that are safe to repeat.
+fn discord_perform(method string, route string, reason string, body ptr, form ptr) -> ptr:
+  set key: discord_route_key(method, route)
+  set headers: "Authorization: Bot " + discord_token + "\nUser-Agent: " + discord_agent
+  if: form == native_null() and body != native_null()
+    set headers: headers + "\nContent-Type: application/json"
+  if: reason != ""
+    set headers: headers + "\nX-Audit-Log-Reason: " + text_replace(url_encode(reason), "+", "%20")
+  set failures: 0
+  set limited: 0
+  while: true
+    call: discord_limit_wait(key)
+    set reply: discord_send(method, route, headers, body, form)
+    set status: http_status(reply)
+    call: discord_limit_learn(key, reply)
+    if: status == 429 and limited < 10
+      set limited: limited + 1
+      set after: text_to_float(http_header(reply, "Retry-After"))
+      set detail: json_parse(http_body(reply))
+      if: json_decimal(detail, "retry_after") > 0.0
+        set after: json_decimal(detail, "retry_after")
+      if: after <= 0.0
+        set after: 1.0
+      if: json_flag(detail, "global") or http_header(reply, "X-RateLimit-Global") != ""
+        set discord_pause_until: time_now() + after
+      else:
+        set entry: json_object()
+        call: json_set_int(entry, "left", 0)
+        call: json_set_float(entry, "until", time_now() + after)
+        call: json_set(discord_limits, key, entry)
+      call: log_line("WARN", "Discord rate limit on " + key + ", waiting " + text_fixed(after, 2) + "s")
+    else:
+      if: (status >= 500 or status == 0) and method != "POST" and failures < 3
+        set failures: failures + 1
+        call: task_sleep(500.0 * failures)
+      else:
+        return: reply
+  return: native_null()
+
+# Every REST helper returns a reply: check it with discord_ok, read it with discord_data.
+fn discord_call(method string, route string, body ptr) -> ptr:
+  return: discord_call_reason(method, route, body, "")
+
+fn discord_call_reason(method string, route string, body ptr, reason string) -> ptr:
+  if: body == native_null()
+    if: method == "GET" or method == "DELETE"
+      return: discord_perform(method, route, reason, native_null(), native_null())
+    return: discord_perform(method, route, reason, blob_text("{}"), native_null())
+  return: discord_perform(method, route, reason, blob_text(json_write(body, 0)), native_null())
+
+# files: array built with discord_file. The JSON body goes along as payload_json.
+fn discord_upload(method string, route string, body ptr, files ptr) -> ptr:
+  if: json_size(files) == 0
+    return: discord_call(method, route, body)
+  set form: http_form_new()
+  call: http_form_add(form, "payload_json", "", "application/json", blob_text(json_write(body, 0)))
+  set i: 0
+  while: i < json_size(files)
+    set file: json_item(files, i)
+    call: http_form_add(form, "files[" + i + "]", json_string(file, "name"), json_string(file, "type"), blob_from_base64(json_string(file, "data")))
+    set i: i + 1
+  return: discord_perform(method, route, "", native_null(), form)
+
+fn discord_file(files ptr, name string, kind string, data ptr) -> int:
+  set file: json_object()
+  call: json_set_text(file, "name", name)
+  call: json_set_text(file, "type", kind)
+  call: json_set_text(file, "data", blob_base64(data, 0))
+  return: json_push(files, file)
+
+fn discord_ok(reply ptr) -> int:
+  return: http_status(reply) >= 200 and http_status(reply) < 300
+
+fn discord_data(reply ptr) -> ptr:
+  if: not discord_ok(reply)
+    return: native_null()
+  return: json_parse(http_body(reply))
+
+fn discord_error(reply ptr) -> string:
+  if: http_status(reply) == 0
+    return: http_error(reply)
+  return: "HTTP " + http_status(reply) + discord_reason(http_status(reply)) + ", " + http_body(reply)
+
+fn discord_reason(status int) -> string:
+  switch: status
+    case 400:
+      return: " Bad Request"
+    case 401:
+      return: " Unauthorized"
+    case 403:
+      return: " Forbidden"
+    case 404:
+      return: " Not Found"
+    case 405:
+      return: " Method Not Allowed"
+    case 429:
+      return: " Too Many Requests"
+    case 500:
+      return: " Internal Server Error"
+    case 502:
+      return: " Bad Gateway"
+    case 503:
+      return: " Service Unavailable"
+    case 504:
+      return: " Gateway Timeout"
+    default:
+      return: ""
+
+# ---- messages, channels, guilds, members ----
+
+fn discord_send_message(channel string, message ptr) -> ptr:
+  return: discord_call("POST", "/channels/" + channel + "/messages", message)
+
+fn discord_send_text(channel string, content string) -> ptr:
+  return: discord_send_message(channel, discord_message(content))
+
+fn discord_send_embed(channel string, embed ptr) -> ptr:
+  set message: json_object()
+  call: discord_add_embed(message, embed)
+  return: discord_send_message(channel, message)
+
+fn discord_send_files(channel string, message ptr, files ptr) -> ptr:
+  return: discord_upload("POST", "/channels/" + channel + "/messages", message, files)
+
+fn discord_edit_message(channel string, id string, message ptr) -> ptr:
+  return: discord_call("PATCH", "/channels/" + channel + "/messages/" + id, message)
+
+fn discord_delete_message(channel string, id string) -> ptr:
+  return: discord_call("DELETE", "/channels/" + channel + "/messages/" + id, native_null())
+
+fn discord_get_message(channel string, id string) -> ptr:
+  return: discord_data(discord_call("GET", "/channels/" + channel + "/messages/" + id, native_null()))
+
+# before "" starts at the newest message. NULL on failure.
+fn discord_messages(channel string, limit int, before string) -> ptr:
+  set route: "/channels/" + channel + "/messages?limit=" + limit
+  if: before != ""
+    set route: route + "&before=" + before
+  return: discord_data(discord_call("GET", route, native_null()))
+
+fn discord_bulk_delete(channel string, ids ptr) -> ptr:
+  if: json_size(ids) == 1
+    return: discord_delete_message(channel, json_as_text(json_item(ids, 0)))
+  set body: json_object()
+  call: json_set(body, "messages", ids)
+  return: discord_call("POST", "/channels/" + channel + "/messages/bulk-delete", body)
+
+fn discord_pin(channel string, id string) -> ptr:
+  return: discord_call("PUT", "/channels/" + channel + "/pins/" + id, native_null())
+
+# emoji: "👍" or "name:id"
+fn discord_react(channel string, id string, emoji string) -> ptr:
+  return: discord_call("PUT", "/channels/" + channel + "/messages/" + id + "/reactions/" + text_replace(url_encode(emoji), "+", "%20") + "/@me", native_null())
+
+fn discord_thread_from_message(channel string, id string, body ptr) -> ptr:
+  return: discord_call("POST", "/channels/" + channel + "/messages/" + id + "/threads", body)
+
+# Id of the direct-message channel with a user, "" when it cannot be opened.
+fn discord_dm(user string) -> string:
+  set body: json_object()
+  call: json_set_text(body, "recipient_id", user)
+  return: json_string(discord_data(discord_call("POST", "/users/@me/channels", body)), "id")
+
+fn discord_create_channel(guild string, body ptr) -> ptr:
+  return: discord_call("POST", "/guilds/" + guild + "/channels", body)
+
+fn discord_edit_channel(channel string, body ptr) -> ptr:
+  return: discord_call("PATCH", "/channels/" + channel, body)
+
+fn discord_delete_channel(channel string) -> ptr:
+  return: discord_call("DELETE", "/channels/" + channel, native_null())
+
+# kind: 0 role, 1 member. allow and deny are permission bits as text.
+fn discord_set_permission(channel string, target string, kind int, allow string, deny string) -> ptr:
+  set body: json_object()
+  call: json_set_int(body, "type", kind)
+  call: json_set_text(body, "allow", allow)
+  call: json_set_text(body, "deny", deny)
+  return: discord_call("PUT", "/channels/" + channel + "/permissions/" + target, body)
+
+fn discord_remove_permission(channel string, target string) -> ptr:
+  return: discord_call("DELETE", "/channels/" + channel + "/permissions/" + target, native_null())
+
+fn discord_fetch_guild(guild string) -> ptr:
+  return: discord_data(discord_call("GET", "/guilds/" + guild + "?with_counts=true", native_null()))
+
+fn discord_fetch_member(guild string, user string) -> ptr:
+  return: discord_data(discord_call("GET", "/guilds/" + guild + "/members/" + user, native_null()))
+
+fn discord_fetch_roles(guild string) -> ptr:
+  return: discord_data(discord_call("GET", "/guilds/" + guild + "/roles", native_null()))
+
+fn discord_fetch_channels(guild string) -> ptr:
+  return: discord_data(discord_call("GET", "/guilds/" + guild + "/channels", native_null()))
+
+fn discord_fetch_invites(guild string) -> ptr:
+  return: discord_data(discord_call("GET", "/guilds/" + guild + "/invites", native_null()))
+
+fn discord_add_role(guild string, user string, role string) -> ptr:
+  return: discord_call("PUT", "/guilds/" + guild + "/members/" + user + "/roles/" + role, native_null())
+
+fn discord_remove_role(guild string, user string, role string) -> ptr:
+  return: discord_call("DELETE", "/guilds/" + guild + "/members/" + user + "/roles/" + role, native_null())
+
+fn discord_edit_member(guild string, user string, body ptr) -> ptr:
+  return: discord_call("PATCH", "/guilds/" + guild + "/members/" + user, body)
+
+# until: Unix time, or 0.0 to lift the timeout.
+fn discord_timeout(guild string, user string, until float) -> ptr:
+  set body: json_object()
+  if: until > 0.0
+    call: json_set_text(body, "communication_disabled_until", time_rfc3339(until, "UTC"))
+  else:
+    call: json_set(body, "communication_disabled_until", native_null())
+  return: discord_edit_member(guild, user, body)
+
+fn discord_nickname(guild string, user string, nick string) -> ptr:
+  set body: json_object()
+  call: json_set_text(body, "nick", nick)
+  return: discord_edit_member(guild, user, body)
+
+fn discord_kick(guild string, user string, reason string) -> ptr:
+  return: discord_call_reason("DELETE", "/guilds/" + guild + "/members/" + user, native_null(), reason)
+
+fn discord_ban(guild string, user string, reason string, delete_seconds int) -> ptr:
+  set body: json_object()
+  call: json_set_int(body, "delete_message_seconds", delete_seconds)
+  return: discord_call_reason("PUT", "/guilds/" + guild + "/bans/" + user, body, reason)
+
+fn discord_unban(guild string, user string) -> ptr:
+  return: discord_call("DELETE", "/guilds/" + guild + "/bans/" + user, native_null())
+
+# guild "" registers global commands.
+fn discord_register_commands(guild string, commands ptr) -> ptr:
+  set scope: "/applications/" + discord_user_id()
+  if: guild != ""
+    set scope: scope + "/guilds/" + guild
+  return: discord_call("PUT", scope + "/commands", commands)
+
+# ---- interactions ----
+
+# kind: 4 message, 5 deferred message, 6 deferred update, 7 update, 8 choices, 9 modal
+fn discord_respond(event ptr, kind int, data ptr) -> ptr:
+  set body: json_object()
+  call: json_set_int(body, "type", kind)
+  if: data != native_null()
+    call: json_set(body, "data", data)
+  return: discord_call("POST", "/interactions/" + json_string(event, "id") + "/" + json_string(event, "token") + "/callback", body)
+
+fn discord_reply(event ptr, content string, private int) -> ptr:
+  return: discord_respond(event, 4, discord_private(discord_message(content), private))
+
+fn discord_reply_embed(event ptr, embed ptr, private int) -> ptr:
+  set message: json_object()
+  call: discord_add_embed(message, embed)
+  return: discord_respond(event, 4, discord_private(message, private))
+
+fn discord_defer(event ptr, private int) -> ptr:
+  return: discord_respond(event, 5, discord_private(json_object(), private))
+
+fn discord_followup(event ptr, message ptr) -> ptr:
+  return: discord_call("POST", "/webhooks/" + json_string(event, "application_id") + "/" + json_string(event, "token") + "?wait=true", message)
+
+fn discord_followup_text(event ptr, content string, private int) -> ptr:
+  return: discord_followup(event, discord_private(discord_message(content), private))
+
+fn discord_edit_reply(event ptr, message ptr) -> ptr:
+  return: discord_call("PATCH", "/webhooks/" + json_string(event, "application_id") + "/" + json_string(event, "token") + "/messages/@original", message)
+
+# Choices for autocomplete: array of text pairs [name, value].
+fn discord_reply_choices(event ptr, choices ptr) -> ptr:
+  set data: json_object()
+  call: json_set(data, "choices", choices)
+  return: discord_respond(event, 8, data)
+
+# The option list that holds the values: below the subcommand when there is one.
+fn discord_option_list(event ptr) -> ptr:
+  set options: json_get(json_get(event, "data"), "options")
+  while: json_number(json_item(options, 0), "type") == 1 or json_number(json_item(options, 0), "type") == 2
+    set options: json_get(json_item(options, 0), "options")
+  return: options
+
+fn discord_subcommand(event ptr) -> string:
+  set first: json_item(json_get(json_get(event, "data"), "options"), 0)
+  if: json_number(first, "type") == 1 or json_number(first, "type") == 2
+    return: json_string(first, "name")
+  return: ""
+
+# The raw value of an option, native_null() when the user left it out.
+fn discord_option_value(event ptr, name string) -> ptr:
+  set options: discord_option_list(event)
+  set i: 0
+  while: i < json_size(options)
+    if: json_string(json_item(options, i), "name") == name
+      return: json_get(json_item(options, i), "value")
+    set i: i + 1
+  return: native_null()
+
+fn discord_has_option(event ptr, name string) -> int:
+  return: discord_option_value(event, name) != native_null()
+
+fn discord_option_text(event ptr, name string, missing string) -> string:
+  if: not discord_has_option(event, name)
+    return: missing
+  return: json_as_text(discord_option_value(event, name))
+
+fn discord_option_int(event ptr, name string, missing int) -> int:
+  if: not discord_has_option(event, name)
+    return: missing
+  return: json_as_int(discord_option_value(event, name))
+
+fn discord_option_flag(event ptr, name string, missing int) -> int:
+  if: not discord_has_option(event, name)
+    return: missing
+  return: json_as_bool(discord_option_value(event, name))
+
+# Name of the option being typed during autocomplete.
+fn discord_focused(event ptr) -> string:
+  set options: discord_option_list(event)
+  set i: 0
+  while: i < json_size(options)
+    if: json_flag(json_item(options, i), "focused")
+      return: json_string(json_item(options, i), "name")
+    set i: i + 1
+  return: ""
+
+# The user, role, channel, member or attachment object behind an option or select value.
+fn discord_resolved(event ptr, kind string, id string) -> ptr:
+  return: json_get(json_get(json_get(json_get(event, "data"), "resolved"), kind), id)
+
+fn discord_user(event ptr) -> ptr:
+  set user: json_get(json_get(event, "member"), "user")
+  if: user == native_null()
+    set user: json_get(event, "user")
+  return: user
+
+# Picture URL of a user object; size is a power of two, 0 for the original.
+fn discord_avatar(user ptr, size int) -> string:
+  set hash: json_string(user, "avatar")
+  set url: "https://cdn.discordapp.com/"
+  if: hash == ""
+    set index: 0
+    set tag: json_string(user, "discriminator")
+    if: tag == "0" or tag == ""
+      set index: id_part(json_string(user, "id"), 22, 6)
+    else:
+      set index: mod(text_to_int(tag), 5)
+    set url: url + "embed/avatars/" + index + ".png"
+  else:
+    set url: url + "avatars/" + json_string(user, "id") + "/" + hash
+    if: text_find(hash, "a_", 0) == 0
+      set url: url + ".gif"
+    else:
+      set url: url + ".png"
+  if: size > 0
+    set url: url + "?size=" + size
+  return: url
+
+fn discord_custom_id(event ptr) -> string:
+  return: json_string(json_get(event, "data"), "custom_id")
+
+# The text typed into a modal field.
+fn discord_field(event ptr, id string) -> string:
+  set rows: json_get(json_get(event, "data"), "components")
+  set i: 0
+  while: i < json_size(rows)
+    set row: json_item(rows, i)
+    set inputs: json_get(row, "components")
+    set k: 0
+    while: k < json_size(inputs)
+      if: json_string(json_item(inputs, k), "custom_id") == id
+        return: json_string(json_item(inputs, k), "value")
+      set k: k + 1
+    # Label layout: the input sits directly in "component".
+    if: json_string(json_get(row, "component"), "custom_id") == id
+      return: json_string(json_get(row, "component"), "value")
+    set i: i + 1
+  return: ""
+
+# ---- builders ----
+
+fn discord_message(content string) -> ptr:
+  set message: json_object()
+  call: json_set_text(message, "content", content)
+  return: message
+
+# Adds the ephemeral flag when private is 1; returns the message.
+fn discord_private(message ptr, private int) -> ptr:
+  if: private
+    call: json_set_int(message, "flags", 64)
+  return: message
+
+fn discord_list(owner ptr, key string) -> ptr:
+  if: json_kind(json_get(owner, key)) != "array"
+    call: json_set(owner, key, json_array())
+  return: json_get(owner, key)
+
+fn discord_add_embed(message ptr, embed ptr) -> int:
+  return: json_push(discord_list(message, "embeds"), embed)
+
+# Empty title or description is left out.
+fn discord_embed(title string, description string, color int) -> ptr:
+  set embed: json_object()
+  if: title != ""
+    call: json_set_text(embed, "title", title)
+  if: description != ""
+    call: json_set_text(embed, "description", description)
+  call: json_set_int(embed, "color", color)
+  return: embed
+
+fn discord_embed_field(embed ptr, name string, value string, inline int) -> int:
+  set field: json_object()
+  call: json_set_text(field, "name", name)
+  call: json_set_text(field, "value", value)
+  call: json_set_bool(field, "inline", inline)
+  return: json_push(discord_list(embed, "fields"), field)
+
+fn discord_embed_footer(embed ptr, text string) -> int:
+  set footer: json_object()
+  call: json_set_text(footer, "text", text)
+  return: json_set(embed, "footer", footer)
+
+# part: "image" or "thumbnail"
+fn discord_embed_picture(embed ptr, part string, url string) -> int:
+  set picture: json_object()
+  call: json_set_text(picture, "url", url)
+  return: json_set(embed, part, picture)
+
+fn discord_embed_author(embed ptr, name string, icon string) -> int:
+  set author: json_object()
+  call: json_set_text(author, "name", name)
+  if: icon != ""
+    call: json_set_text(author, "icon_url", icon)
+  return: json_set(embed, "author", author)
+
+fn discord_embed_now(embed ptr) -> int:
+  return: json_set_text(embed, "timestamp", time_rfc3339(time_now(), "UTC"))
+
+# An action row added to the message (or modal).
+fn discord_row(message ptr) -> ptr:
+  set row: json_object()
+  call: json_set_int(row, "type", 1)
+  call: json_set(row, "components", json_array())
+  call: json_push(discord_list(message, "components"), row)
+  return: row
+
+# style: 1 primary, 2 secondary, 3 success, 4 danger, 5 link (id is then a URL)
+# emoji: "", "👍" or "name:id"
+fn discord_button(row ptr, style int, label string, id string, emoji string) -> ptr:
+  set button: json_object()
+  call: json_set_int(button, "type", 2)
+  call: json_set_int(button, "style", style)
+  if: label != ""
+    call: json_set_text(button, "label", label)
+  if: style == 5
+    call: json_set_text(button, "url", id)
+  else:
+    call: json_set_text(button, "custom_id", id)
+  if: emoji != ""
+    call: json_set(button, "emoji", discord_emoji(emoji))
+  call: json_push(json_get(row, "components"), button)
+  return: button
+
+fn discord_emoji(text string) -> ptr:
+  set emoji: json_object()
+  set custom: regex_find("^(?:<a?:)?(\\w+):(\\d+)>?$", text, 1)
+  if: json_size(custom) == 1
+    call: json_set_text(emoji, "name", json_as_text(json_item(json_item(custom, 0), 1)))
+    call: json_set_text(emoji, "id", json_as_text(json_item(json_item(custom, 0), 2)))
+  else:
+    call: json_set_text(emoji, "name", text)
+  return: emoji
+
+# kind: 3 text, 5 user, 6 role, 8 channel
+fn discord_select(row ptr, kind int, id string, placeholder string) -> ptr:
+  set select: json_object()
+  call: json_set_int(select, "type", kind)
+  call: json_set_text(select, "custom_id", id)
+  if: placeholder != ""
+    call: json_set_text(select, "placeholder", placeholder)
+  call: json_push(json_get(row, "components"), select)
+  return: select
+
+fn discord_select_option(select ptr, label string, value string, description string, emoji string) -> ptr:
+  set option: json_object()
+  call: json_set_text(option, "label", label)
+  call: json_set_text(option, "value", value)
+  if: description != ""
+    call: json_set_text(option, "description", description)
+  if: emoji != ""
+    call: json_set(option, "emoji", discord_emoji(emoji))
+  call: json_push(discord_list(select, "options"), option)
+  return: option
+
+fn discord_modal(id string, title string) -> ptr:
+  set modal: json_object()
+  call: json_set_text(modal, "custom_id", id)
+  call: json_set_text(modal, "title", title)
+  call: json_set(modal, "components", json_array())
+  return: modal
+
+# style: 1 one line, 2 paragraph. The result takes min_length, max_length, value.
+fn discord_input(modal ptr, id string, label string, style int, placeholder string, required int) -> ptr:
+  set input: json_object()
+  call: json_set_int(input, "type", 4)
+  call: json_set_text(input, "custom_id", id)
+  call: json_set_text(input, "label", label)
+  call: json_set_int(input, "style", style)
+  if: placeholder != ""
+    call: json_set_text(input, "placeholder", placeholder)
+  call: json_set_bool(input, "required", required)
+  call: json_push(json_get(discord_row(modal), "components"), input)
+  return: input
+
+# permissions: bits as text a member needs by default, "" for everyone
+fn discord_command(commands ptr, name string, description string, permissions string) -> ptr:
+  set command: json_object()
+  call: json_set_text(command, "name", name)
+  call: json_set_text(command, "description", description)
+  if: permissions != ""
+    call: json_set_text(command, "default_member_permissions", permissions)
+  if: commands != native_null()
+    call: json_push(commands, command)
+  return: command
+
+# kind: 1 subcommand, 2 group, 3 text, 4 integer, 5 flag, 6 user, 7 channel,
+# 8 role, 9 mentionable, 10 number, 11 attachment
+fn discord_option(command ptr, kind int, name string, description string, required int) -> ptr:
+  set option: json_object()
+  call: json_set_int(option, "type", kind)
+  call: json_set_text(option, "name", name)
+  call: json_set_text(option, "description", description)
+  if: required
+    call: json_set_bool(option, "required", 1)
+  call: json_push(discord_list(command, "options"), option)
+  return: option
+
+# Also builds autocomplete answers: pass an object and read its "choices".
+fn discord_choice(option ptr, name string, value ptr) -> int:
+  set choice: json_object()
+  call: json_set_text(choice, "name", name)
+  call: json_set(choice, "value", value)
+  return: json_push(discord_list(option, "choices"), choice)
+
+# ---- cache ----
+
+fn discord_user_id() -> string:
+  return: json_string(json_get(discord_cache, "user"), "id")
+
+fn discord_guild(id string) -> ptr:
+  return: json_get(json_get(discord_cache, "guilds"), id)
+
+fn discord_first_guild() -> string:
+  return: json_as_text(json_item(json_get(discord_cache, "order"), 0))
+
+fn discord_channel(id string) -> ptr:
+  return: json_get(json_get(discord_guild(json_string(json_get(discord_cache, "channels"), id)), "channels"), id)
+
+fn discord_role(guild string, id string) -> ptr:
+  return: json_get(json_get(discord_guild(guild), "roles"), id)
+
+# The voice state of a member, native_null() when not in a voice channel.
+fn discord_voice(guild string, user string) -> ptr:
+  return: json_get(json_get(discord_guild(guild), "voice_states"), user)
+
+# Permission bits of a member in a channel ("" for the guild itself).
+fn discord_permissions(guild string, channel string, user string, role_ids ptr) -> string:
+  set home: discord_guild(guild)
+  if: home == native_null()
+    return: "0"
+  if: json_string(home, "owner_id") == user
+    return: "18446744073709551615"
+  set bits: json_string(discord_role(guild, guild), "permissions")
+  set i: 0
+  while: i < json_size(role_ids)
+    set bits: bits_or(bits, json_string(discord_role(guild, json_as_text(json_item(role_ids, i))), "permissions"))
+    set i: i + 1
+  if: bits_has(bits, "8")
+    return: "18446744073709551615"
+  if: channel == ""
+    return: bits
+  set place: discord_channel(channel)
+  if: json_get(place, "thread_metadata") != native_null()
+    set place: discord_channel(json_string(place, "parent_id"))
+  set rules: json_get(place, "permission_overwrites")
+  set bits: discord_apply_rule(bits, rules, guild)
+  set allow: "0"
+  set deny: "0"
+  set i: 0
+  while: i < json_size(rules)
+    set rule: json_item(rules, i)
+    set k: 0
+    while: k < json_size(role_ids)
+      if: json_as_text(json_item(role_ids, k)) == json_string(rule, "id")
+        set allow: bits_or(allow, json_string(rule, "allow"))
+        set deny: bits_or(deny, json_string(rule, "deny"))
+      set k: k + 1
+    set i: i + 1
+  set bits: bits_or(bits_clear(bits, deny), allow)
+  return: discord_apply_rule(bits, rules, user)
+
+fn discord_apply_rule(bits string, rules ptr, id string) -> string:
+  set i: 0
+  while: i < json_size(rules)
+    set rule: json_item(rules, i)
+    if: json_string(rule, "id") == id
+      return: bits_or(bits_clear(bits, json_string(rule, "deny")), json_string(rule, "allow"))
+    set i: i + 1
+  return: bits
+
+# Turns an array of objects into an object keyed by one of their fields.
+fn discord_index(items ptr, field string) -> ptr:
+  set out: json_object()
+  set i: 0
+  while: i < json_size(items)
+    call: json_set(out, json_string(json_item(items, i), field), json_item(items, i))
+    set i: i + 1
+  return: out
+
+fn discord_cache_channel(guild string, channel ptr) -> int:
+  set home: discord_guild(guild)
+  if: home == native_null()
+    return: 0
+  call: json_set(json_get(home, "channels"), json_string(channel, "id"), channel)
+  return: json_set_text(json_get(discord_cache, "channels"), json_string(channel, "id"), guild)
+
+fn discord_forget_guild(id string) -> int:
+  set old: json_keys(json_get(discord_guild(id), "channels"))
+  set i: 0
+  while: i < json_size(old)
+    call: json_remove(json_get(discord_cache, "channels"), json_as_text(json_item(old, i)))
+    set i: i + 1
+  return: json_remove(json_get(discord_cache, "guilds"), id)
+
+fn discord_cache_guild(guild ptr) -> int:
+  set id: json_string(guild, "id")
+  set known: discord_guild(id) != native_null()
+  call: discord_forget_guild(id)
+  set channels: json_get(guild, "channels")
+  set threads: json_get(guild, "threads")
+  set i: 0
+  while: i < json_size(threads)
+    call: json_push(channels, json_item(threads, i))
+    set i: i + 1
+  # Members and presences are large and go stale; fetch a member when needed.
+  call: json_remove(guild, "members")
+  call: json_remove(guild, "presences")
+  call: json_remove(guild, "threads")
+  call: json_set(guild, "roles", discord_index(json_get(guild, "roles"), "id"))
+  call: json_set(guild, "voice_states", discord_index(json_get(guild, "voice_states"), "user_id"))
+  call: json_set(guild, "channels", json_object())
+  call: json_set(json_get(discord_cache, "guilds"), id, guild)
+  set i: 0
+  while: i < json_size(channels)
+    call: discord_cache_channel(id, json_item(channels, i))
+    set i: i + 1
+  set order: json_get(discord_cache, "order")
+  set i: 0
+  while: i < json_size(order)
+    if: json_as_text(json_item(order, i)) == id
+      return: 0
+    set i: i + 1
+  return: json_push_text(order, id)
+
+fn discord_drop_order(id string) -> int:
+  set order: json_get(discord_cache, "order")
+  set i: 0
+  while: i < json_size(order)
+    if: json_as_text(json_item(order, i)) == id
+      return: json_remove_at(order, i)
+    set i: i + 1
+  return: 0
+
+fn discord_cache_merge(guild ptr, change ptr) -> int:
+  set keys: json_keys(change)
+  set i: 0
+  while: i < json_size(keys)
+    set key: json_as_text(json_item(keys, i))
+    if: key == "roles"
+      call: json_set(guild, key, discord_index(json_get(change, key), "id"))
+    else:
+      call: json_set(guild, key, json_get(change, key))
+    set i: i + 1
+  return: 0
+
+fn discord_cache_count(guild string, change int) -> int:
+  set home: discord_guild(guild)
+  return: json_set_int(home, "member_count", json_number(home, "member_count") + change)
+
+fn discord_cache_event(name string, data ptr) -> int:
+  set guild: json_string(data, "guild_id")
+  set id: json_string(data, "id")
+  switch: name
+    case "READY":
+      call: json_set(discord_cache, "user", json_get(data, "user"))
+      call: json_set(discord_cache, "guilds", json_object())
+      call: json_set(discord_cache, "channels", json_object())
+      call: json_set(discord_cache, "order", json_array())
+      set listed: json_get(data, "guilds")
+      set i: 0
+      while: i < json_size(listed)
+        call: json_push(json_get(discord_cache, "order"), json_get(json_item(listed, i), "id"))
+        set i: i + 1
+    case "GUILD_CREATE":
+      call: discord_cache_guild(data)
+    case "GUILD_UPDATE":
+      call: discord_cache_merge(discord_guild(id), data)
+    case "GUILD_DELETE":
+      call: discord_forget_guild(id)
+      if: not json_flag(data, "unavailable")
+        call: discord_drop_order(id)
+    case "CHANNEL_CREATE":
+      call: discord_cache_channel(guild, data)
+    case "CHANNEL_UPDATE":
+      call: discord_cache_channel(guild, data)
+    case "THREAD_CREATE":
+      call: discord_cache_channel(guild, data)
+    case "THREAD_UPDATE":
+      call: discord_cache_channel(guild, data)
+    case "CHANNEL_DELETE":
+      call: discord_cache_remove_channel(guild, id)
+    case "THREAD_DELETE":
+      call: discord_cache_remove_channel(guild, id)
+    case "GUILD_ROLE_CREATE":
+      call: json_set(json_get(discord_guild(guild), "roles"), json_string(json_get(data, "role"), "id"), json_get(data, "role"))
+    case "GUILD_ROLE_UPDATE":
+      call: json_set(json_get(discord_guild(guild), "roles"), json_string(json_get(data, "role"), "id"), json_get(data, "role"))
+    case "GUILD_ROLE_DELETE":
+      call: json_remove(json_get(discord_guild(guild), "roles"), json_string(data, "role_id"))
+    case "GUILD_MEMBER_ADD":
+      call: discord_cache_count(guild, 1)
+    case "GUILD_MEMBER_REMOVE":
+      call: discord_cache_count(guild, -1)
+    case "VOICE_STATE_UPDATE":
+      set voices: json_get(discord_guild(guild), "voice_states")
+      if: json_string(data, "channel_id") == ""
+        call: json_remove(voices, json_string(data, "user_id"))
+      else:
+        call: json_set(voices, json_string(data, "user_id"), data)
+    default:
+      return: 0
+  return: 1
+
+fn discord_cache_remove_channel(guild string, id string) -> int:
+  call: json_remove(json_get(discord_guild(guild), "channels"), id)
+  return: json_remove(json_get(discord_cache, "channels"), id)
+
+# ---- Gateway ----
+
+# Starts the connection. Register handlers first: ow_rt_on("MESSAGE_CREATE",
+# native_callback("on_message")). A handler runs as its own task and reads its
+# event with discord_event(). "DISCORD_UP" and "DISCORD_DOWN" report the connection.
+fn discord_start(token string, intents int) -> int:
+  set discord_token: token
+  set discord_intents: intents
+  if: discord_limits == native_null()
+    set discord_limits: json_retain(json_object())
+  if: discord_cache == native_null()
+    set discord_cache: json_retain(json_object())
+  set discord_running: 1
+  return: ow_rt_spawn(native_callback("discord_gateway_task"), "")
+
+fn discord_event() -> ptr:
+  return: json_parse(task_payload())
+
+# Waits for the first READY. 0 on timeout or when Discord refuses the bot.
+fn discord_wait_ready(seconds float) -> int:
+  set until: time_now() + seconds
+  while: not discord_ready_flag and not discord_fatal and time_now() < until
+    if: runtime_stopping()
+      return: 0
+    call: task_sleep(50.0)
+  return: discord_ready_flag
+
+# Closes the session and waits for the gateway task to end.
+fn discord_stop() -> int:
+  set discord_stop_flag: 1
+  if: discord_socket != native_null()
+    call: ws_shutdown(discord_socket, 1000)
+  set until: time_now() + 5.0
+  while: discord_running and time_now() < until
+    call: task_sleep(20.0)
+  return: 0
+
+# Sends a gateway command such as op 4 (voice state). -1 while disconnected.
+fn discord_gateway_send(op int, data ptr) -> int:
+  if: discord_socket == native_null()
+    return: -1
+  set message: json_object()
+  call: json_set_int(message, "op", op)
+  call: json_set(message, "d", data)
+  return: ws_send(discord_socket, json_write(message, 0))
+
+# channel "" leaves voice.
+fn discord_join_voice(guild string, channel string, mute int, deaf int) -> int:
+  set data: json_object()
+  call: json_set_text(data, "guild_id", guild)
+  if: channel == ""
+    call: json_set(data, "channel_id", native_null())
+  else:
+    call: json_set_text(data, "channel_id", channel)
+  call: json_set_bool(data, "self_mute", mute)
+  call: json_set_bool(data, "self_deaf", deaf)
+  return: discord_gateway_send(4, data)
+
+fn discord_heartbeat() -> int:
+  if: discord_sequence < 0
+    return: discord_gateway_send(1, native_null())
+  return: discord_gateway_send(1, json_int(discord_sequence))
+
+fn discord_identify() -> int:
+  set data: json_object()
+  call: json_set_text(data, "token", discord_token)
+  if: discord_session != ""
+    call: json_set_text(data, "session_id", discord_session)
+    call: json_set_int(data, "seq", discord_sequence)
+    return: discord_gateway_send(6, data)
+  set about: json_object()
+  call: json_set_text(about, "os", "linux")
+  call: json_set_text(about, "browser", "OWCord")
+  call: json_set_text(about, "device", "OWCord")
+  call: json_set_int(data, "intents", discord_intents)
+  call: json_set_int(data, "large_threshold", 50)
+  call: json_set(data, "properties", about)
+  return: discord_gateway_send(2, data)
+
+fn discord_forget_session() -> int:
+  set discord_session: ""
+  set discord_resume_url: ""
+  set discord_sequence: -1
+  return: 0
+
+fn discord_gateway_url() -> string:
+  if: discord_session != "" and discord_resume_url != ""
+    return: discord_resume_url
+  set reply: discord_call("GET", "/gateway/bot", native_null())
+  if: http_status(reply) == 401
+    call: log_line("ERROR", "Discord rejected the bot token")
+    set discord_fatal: 4004
+    return: ""
+  set about: discord_data(reply)
+  if: json_has(json_get(about, "session_start_limit"), "remaining")
+    if: json_number(json_get(about, "session_start_limit"), "remaining") <= 0
+      set pause: json_decimal(json_get(about, "session_start_limit"), "reset_after")
+      call: log_line("ERROR", "Discord session start limit reached, retrying in " + text_fixed(pause / 1000.0, 0) + "s")
+      call: discord_pause(pause)
+      return: ""
+  return: json_string(about, "url")
+
+# Sleeps in short steps so a stop request is noticed.
+fn discord_pause(ms float) -> int:
+  set until: time_now() + ms / 1000.0
+  while: time_now() < until and not discord_stop_flag and not runtime_stopping()
+    set left: (until - time_now()) * 1000.0
+    if: left > 200.0
+      set left: 200.0
+    call: task_sleep(left)
+  return: 0
+
+fn discord_dispatch(message ptr, raw string) -> int:
+  set name: json_string(message, "t")
+  set data: json_get(message, "d")
+  if: name == "READY"
+    set discord_session: json_string(data, "session_id")
+    set discord_resume_url: json_string(data, "resume_gateway_url")
+  set payload: ""
+  if: name != "GUILD_CREATE"
+    set payload: json_write(data, 0)
+  else:
+    # The cache keeps a trimmed guild; handlers get what they can act on.
+    set payload: "{\"id\":" + json_write(json_get(data, "id"), 0) + ",\"name\":" + json_write(json_get(data, "name"), 0) + "}"
+  call: discord_cache_event(name, data)
+  if: name == "READY" or name == "RESUMED"
+    set discord_connected: 1
+    if: discord_lost_at > 0.0
+      call: log_line("INFO", "gateway reconnected (" + name + ") after " + text_fixed(time_now() - discord_lost_at, 0) + "s")
+    set discord_lost_at: 0.0
+    set discord_ready_flag: 1
+    call: task_emit("DISCORD_UP", name)
+  call: task_emit(name, payload)
+  return: 0
+
+# Codes that another attempt cannot fix.
+fn discord_is_fatal(code int) -> int:
+  return: code == 4004 or (code >= 4010 and code <= 4014)
+
+# One connection, from connect to close. Returns 1 when it got a session.
+fn discord_gateway_once() -> int:
+  set url: discord_gateway_url()
+  if: url == ""
+    return: 0
+  set socket: ws_connect(url + "/?v=10&encoding=json", "", 20000)
+  if: socket == native_null()
+    call: log_line("WARN", "gateway connection failed")
+    set discord_resume_url: ""
+    return: 0
+  if: discord_stop_flag
+    call: ws_close(socket, 1000)
+    return: 0
+  set discord_socket: socket
+  set interval: 0.0
+  set next_beat: time_now() + 20.0
+  set waiting: 0
+  set healthy: 0
+  set code: 1006
+  while: not discord_stop_flag
+    set mark: pool_mark()
+    set wait: (next_beat - time_now()) * 1000.0
+    if: wait < 0.0
+      set wait: 0.0
+    set got: ws_receive(socket, wait)
+    if: got < 0
+      set code: ws_code(socket)
+      call: pool_release(mark)
+      break
+    if: got > 0
+      set raw: ws_text(socket)
+      set message: json_parse(raw)
+      if: json_kind(json_get(message, "s")) == "int"
+        set discord_sequence: json_number(message, "s")
+      switch: json_number(message, "op")
+        case 0:
+          set healthy: 1
+          call: discord_dispatch(message, raw)
+        case 1:
+          call: discord_heartbeat()
+        case 7:
+          call: ws_shutdown(socket, 4000)
+        case 9:
+          if: not json_flag(message, "d")
+            call: discord_forget_session()
+          call: discord_pause(1000.0 + 4000.0 * random_int(1000) / 1000.0)
+          call: ws_shutdown(socket, 4000)
+        case 10:
+          set interval: json_number(json_get(message, "d"), "heartbeat_interval") / 1000.0
+          set next_beat: time_now() + interval * random_int(1000) / 1000.0
+          set discord_last_ack: time_now()
+          call: discord_identify()
+        case 11:
+          set waiting: 0
+          set discord_last_ack: time_now()
+        default:
+          set waiting: waiting
+    if: time_now() >= next_beat
+      if: waiting or interval <= 0.0
+        # Not a normal close code, so Discord keeps the session for a resume.
+        call: log_line("WARN", "gateway stopped answering, reconnecting")
+        call: ws_shutdown(socket, 4000)
+      else:
+        set waiting: 1
+        call: discord_heartbeat()
+        set next_beat: time_now() + interval
+    call: pool_release(mark)
+  set discord_socket: native_null()
+  call: ws_close(socket, 1000)
+  if: discord_is_fatal(code)
+    call: log_line("ERROR", "Discord closed the gateway for good, code " + code)
+    set discord_fatal: code
+  if: code == 4007 or code == 4009 or code == 1000 or code == 1001
+    call: discord_forget_session()
+  if: discord_connected
+    set discord_connected: 0
+    if: not discord_stop_flag
+      if: not discord_fatal
+        set discord_lost_at: time_now()
+        call: log_line("WARN", "gateway disconnected (code " + code + "), reconnecting")
+      call: task_emit("DISCORD_DOWN", "" + code)
+  return: healthy
+
+fn discord_gateway_task(unused int) -> int:
+  set delay: 1.0
+  while: not discord_stop_flag and not discord_fatal
+    set mark: pool_mark()
+    if: discord_gateway_once()
+      set delay: 1.0
+    call: pool_release(mark)
+    if: not discord_stop_flag and not discord_fatal
+      call: discord_pause(1000.0 * delay)
+      set delay: delay * 2.0
+      if: delay > 60.0
+        set delay: 60.0
+  set discord_running: 0
+  return: 0

@@ -1,0 +1,211 @@
+import "../Discord.ow"
+
+# A small Discord inside the test process: REST plus one Gateway connection.
+# It records every request and answers from a table the test fills.
+global mock_port int: 0
+global mock_socket ptr: native_null()
+global mock_requests ptr: native_null()
+global mock_answers ptr: native_null()
+global mock_next_id int: 0
+global mock_failures int: 0
+global mock_identifies int: 0
+global mock_resumes int: 0
+global mock_beats int: 0
+global mock_sequence int: 0
+global mock_silent int: 0
+global mock_interval int: 400
+global mock_guilds string: "[]"
+
+fn mock_check(ok int, what string) -> int:
+  if: not ok
+    print: "FAIL " + what
+    set mock_failures: mock_failures + 1
+  return: ok
+
+fn mock_same(actual string, expected string, what string) -> int:
+  if: actual == expected
+    return: 1
+  return: mock_check(0, what + "\n  expected " + expected + "\n  got      " + actual)
+
+# Points the client at the mock. Call after runtime_start. Set mock_port first
+# for a fixed port; other programs can then use the mock through a TLS proxy
+# that answers for discord.com.
+fn mock_start() -> int:
+  set mock_requests: json_retain(json_array())
+  set mock_answers: json_retain(json_object())
+  call: ow_rt_spawn(native_callback("mock_serve"), "")
+  call: queue_pop("mock-ready", 5000.0)
+  set discord_api: "http://127.0.0.1:" + mock_port
+  return: 0
+
+# Answers "GET /guilds/1" (path without query) with this status and JSON text.
+fn mock_answer(route string, status int, body string) -> int:
+  set answer: json_object()
+  call: json_set_int(answer, "status", status)
+  call: json_set_text(answer, "body", body)
+  return: json_set(mock_answers, route, answer)
+
+# As mock_answer, but used once before the normal answer. headers: "Name: value" lines
+fn mock_answer_once(route string, status int, body string) -> int:
+  set answer: json_object()
+  call: json_set_int(answer, "status", status)
+  call: json_set_text(answer, "body", body)
+  call: json_set_bool(answer, "once", 1)
+  return: json_set(mock_answers, route, answer)
+
+fn mock_clear() -> int:
+  while: json_size(mock_requests) > 0
+    call: json_remove_at(mock_requests, json_size(mock_requests) - 1)
+  return: 0
+
+# Newest request whose "METHOD /path?query" matches the pattern, native_null() if none.
+fn mock_find(pattern string) -> ptr:
+  set i: json_size(mock_requests) - 1
+  while: i >= 0
+    if: regex_test(pattern, json_string(json_item(mock_requests, i), "route"))
+      return: json_item(mock_requests, i)
+    set i: i - 1
+  return: native_null()
+
+fn mock_count(pattern string) -> int:
+  set n: 0
+  set i: 0
+  while: i < json_size(mock_requests)
+    set n: n + regex_test(pattern, json_string(json_item(mock_requests, i), "route"))
+    set i: i + 1
+  return: n
+
+# Waits up to two seconds for a matching request and returns its body as text.
+fn mock_wait(pattern string) -> string:
+  set until: time_now() + 2.0
+  while: mock_find(pattern) == native_null() and time_now() < until
+    call: task_sleep(5.0)
+  set hit: mock_find(pattern)
+  if: hit == native_null()
+    call: mock_check(0, "no request matched " + pattern)
+    return: ""
+  return: json_string(hit, "body")
+
+# Lets background work settle before checking that nothing was sent.
+fn mock_settle() -> int:
+  return: task_sleep(150.0)
+
+# Delivers an event to the bot.
+fn mock_dispatch(name string, data string) -> int:
+  set mock_sequence: mock_sequence + 1
+  return: mock_push("{\"op\":0,\"s\":" + mock_sequence + ",\"t\":\"" + name + "\",\"d\":" + data + "}")
+
+fn mock_push(raw string) -> int:
+  set until: time_now() + 3.0
+  while: mock_socket == native_null() and time_now() < until
+    call: task_sleep(5.0)
+  return: ws_send(mock_socket, raw)
+
+fn mock_drop(code int) -> int:
+  set socket: mock_socket
+  set mock_socket: native_null()
+  return: ws_shutdown(socket, code)
+
+fn mock_id() -> string:
+  set mock_next_id: mock_next_id + 1
+  return: "9000000000000" + text_pad(mock_next_id, 5)
+
+fn mock_serve(unused int) -> int:
+  set server: http_listen("127.0.0.1", mock_port, 33554432)
+  set mock_port: http_listen_port(server)
+  call: queue_push("mock-ready", "1")
+  while: not runtime_stopping()
+    set mark: pool_mark()
+    set request: http_next(server, 100.0)
+    if: request != native_null()
+      if: request_header(request, "sec-websocket-key") != ""
+        call: ow_rt_spawn(native_callback("mock_gateway"), request_share(request))
+      else:
+        call: mock_rest(request)
+    call: pool_release(mark)
+  return: 0
+
+# API requests lose their version prefix; requests for any other host keep the
+# host in front, as in "POST api.stripe.com/v1/charges".
+fn mock_path(request ptr) -> string:
+  set host: request_header(request, "host")
+  if: host == "discord.com" or text_find(host, "127.0.0.1", 0) == 0
+    return: regex_replace("^/api/v\\d+", request_path(request), "")
+  return: host + request_path(request)
+
+fn mock_rest(request ptr) -> int:
+  set path: mock_path(request)
+  set full: path
+  if: request_query(request) != ""
+    set full: path + "?" + request_query(request)
+  set raw: blob_as_text(request_body(request))
+  set entry: json_object()
+  set body: raw
+  if: text_find(request_header(request, "content-type"), "multipart/", 0) == 0
+    call: json_set_text(entry, "multipart", raw)
+    set payload: regex_find("name=\"payload_json\"[^{]*(\\{.*\\})\\r\\n--", raw, 1)
+    set body: json_as_text(json_item(json_item(payload, 0), 1))
+  call: json_set_text(entry, "route", request_method(request) + " " + full)
+  call: json_set_text(entry, "body", body)
+  call: json_set_text(entry, "authorization", request_header(request, "authorization"))
+  call: json_set_text(entry, "reason", request_header(request, "x-audit-log-reason"))
+  call: json_push(mock_requests, entry)
+  set route: request_method(request) + " " + path
+  set answer: json_get(mock_answers, route)
+  if: answer != native_null()
+    if: json_flag(answer, "once")
+      call: json_remove(mock_answers, route)
+    return: request_reply_text(request, json_number(answer, "status"), "application/json", json_string(answer, "body"))
+  if: path == "/gateway/bot" or path == "/gateway"
+    return: request_reply_text(request, 200, "application/json", "{\"url\":\"ws://127.0.0.1:" + mock_port + "\",\"session_start_limit\":{\"remaining\":1000,\"reset_after\":0}}")
+  # Created objects come back with an id, as Discord does.
+  set method: request_method(request)
+  if: method == "POST" or method == "PATCH"
+    set made: json_parse(body)
+    if: json_kind(made) == "object"
+      if: not json_has(made, "id")
+        call: json_set_text(made, "id", mock_id())
+      set channel: regex_find("^/channels/(\\d+)/messages", path, 1)
+      if: json_size(channel) == 1
+        call: json_set_text(made, "channel_id", json_as_text(json_item(json_item(channel, 0), 1)))
+      return: request_reply_text(request, 200, "application/json", json_write(made, 0))
+  if: method == "PUT" and regex_test("/commands$", path)
+    return: request_reply_text(request, 200, "application/json", body)
+  if: method == "GET"
+    return: request_reply_text(request, 404, "application/json", "{\"message\":\"Unknown\",\"code\":10000}")
+  return: request_reply_text(request, 204, "", "")
+
+fn mock_gateway(unused int) -> int:
+  set request: request_adopt(task_payload())
+  set socket: request_websocket(request)
+  if: socket == native_null()
+    return: 0
+  call: ws_send(socket, "{\"op\":10,\"d\":{\"heartbeat_interval\":" + mock_interval + "}}")
+  while: not runtime_stopping()
+    set mark: pool_mark()
+    set got: ws_receive(socket, 100.0)
+    if: got < 0
+      break
+    if: got == 1
+      set message: json_parse(ws_text(socket))
+      switch: json_number(message, "op")
+        case 1:
+          set mock_beats: mock_beats + 1
+          if: not mock_silent
+            call: ws_send(socket, "{\"op\":11}")
+        case 2:
+          set mock_identifies: mock_identifies + 1
+          set mock_sequence: 1
+          set url: "ws://127.0.0.1:" + mock_port
+          call: ws_send(socket, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"session-" + mock_identifies + "\",\"resume_gateway_url\":\"" + url + "\",\"user\":{\"id\":\"100\",\"username\":\"OreoBot\",\"discriminator\":\"0\",\"bot\":true},\"application\":{\"id\":\"100\"},\"guilds\":" + mock_guilds + "}}")
+          set mock_socket: socket
+        case 6:
+          set mock_resumes: mock_resumes + 1
+          set mock_socket: socket
+          call: mock_dispatch("RESUMED", "{}")
+        default:
+          call: queue_push("gateway-op", ws_text(socket))
+    call: pool_release(mark)
+  if: mock_socket == socket
+    set mock_socket: native_null()
+  return: ws_close(socket, 1000)
