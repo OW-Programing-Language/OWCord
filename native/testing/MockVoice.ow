@@ -1,0 +1,213 @@
+import "MockDiscord.ow"
+import "@owsystem/native-system/VoicePeer.ow"
+
+# The voice side of the mock: answers voice state updates (op 4), runs a voice
+# gateway behind MOCK_SOCKET and records the audio. Every command it receives is
+# added to mock_requests, as "GATEWAY 4" or "VOICE <op>". Heartbeats (op 3) and
+# speaking (op 5) depend on timing and are only counted.
+
+# dave: protocol version to offer; modes; silent 1: Discord ignores the join;
+# refuse: close code after Identify; reason: text of that close
+global mock_voice_options ptr: native_null()
+global mock_voice_endpoint string: ""
+global mock_voice_peer ptr: native_null()
+global mock_voice_socket ptr: native_null()
+global mock_voice_key ptr: native_null()
+global mock_voice_sessions int: 0
+global mock_voice_sequence int: 0
+global mock_voice_transition int: 0
+global mock_voice_executed int: -1
+global mock_voice_beats int: 0
+global mock_voice_bad_beats int: 0
+global mock_voice_spoken int: 0
+global mock_voice_channel string: ""
+global mock_voice_guild string: ""
+
+# endpoint: what VOICE_SERVER_UPDATE announces, without a scheme
+fn mock_voice_start(endpoint string) -> int:
+  set mock_voice_endpoint: endpoint
+  set mock_voice_options: json_retain(json_object())
+  set mock_voice_peer: voice_peer_listen(0)
+  call: ow_rt_spawn(native_callback("mock_voice_commands"), "")
+  return: 0
+
+fn mock_voice_note(route string, body ptr) -> int:
+  set entry: json_object()
+  call: json_set_text(entry, "route", route)
+  call: json_set_text(entry, "body", json_write(body, 0))
+  return: json_push(mock_requests, entry)
+
+fn mock_voice_commands(unused int) -> int:
+  while: not runtime_stopping()
+    set mark: pool_mark()
+    set message: json_parse(queue_pop("gateway-op", 200.0))
+    if: json_number(message, "op") == 4
+      call: mock_voice_request(json_get(message, "d"))
+    call: pool_release(mark)
+  return: 0
+
+fn mock_voice_request(data ptr) -> int:
+  call: mock_voice_note("GATEWAY 4", data)
+  if: json_flag(mock_voice_options, "silent")
+    return: 0
+  set mock_voice_guild: json_string(data, "guild_id")
+  if: json_string(data, "channel_id") == ""
+    return: mock_voice_state("")
+  set mock_voice_sessions: mock_voice_sessions + 1
+  call: mock_voice_state(json_string(data, "channel_id"))
+  return: mock_voice_server()
+
+fn mock_voice_state(channel string) -> int:
+  set mock_voice_channel: channel
+  set state: json_object()
+  call: json_set_text(state, "guild_id", mock_voice_guild)
+  call: json_set_text(state, "user_id", "100")
+  call: json_set_text(state, "session_id", "voice-session-" + mock_voice_sessions)
+  if: channel == ""
+    call: json_set(state, "channel_id", native_null())
+  else:
+    call: json_set_text(state, "channel_id", channel)
+  return: mock_dispatch("VOICE_STATE_UPDATE", json_write(state, 0))
+
+# Sent on joining, and again when a call moves to another server.
+fn mock_voice_server() -> int:
+  set server: json_object()
+  call: json_set_text(server, "guild_id", mock_voice_guild)
+  call: json_set_text(server, "token", "voice-token-" + mock_voice_sessions)
+  call: json_set_text(server, "endpoint", mock_voice_endpoint)
+  return: mock_dispatch("VOICE_SERVER_UPDATE", json_write(server, 0))
+
+fn mock_voice_send(socket ptr, op int, data string) -> int:
+  set mock_voice_sequence: mock_voice_sequence + 1
+  return: ws_send(socket, "{\"op\":" + op + ",\"seq\":" + mock_voice_sequence + ",\"d\":" + data + "}")
+
+fn mock_voice_binary(op int, first int, payload ptr) -> int:
+  set mock_voice_sequence: mock_voice_sequence + 1
+  set message: blob_new()
+  call: blob_append_int(message, mock_voice_sequence, 2, 1)
+  call: blob_append_int(message, op, 1, 1)
+  if: first >= 0
+    call: blob_append_int(message, first, 2, 1)
+  call: blob_append(message, payload)
+  return: ws_send_blob(mock_voice_socket, message)
+
+# ---- what Discord may do to a call ----
+
+fn mock_voice_drop(code int, reason string) -> int:
+  set socket: mock_voice_socket
+  set mock_voice_socket: native_null()
+  return: ws_refuse(socket, code, reason)
+
+# Someone else joined: a commit the client did not take part in.
+fn mock_voice_commit() -> int:
+  set mock_voice_transition: mock_voice_transition + 1
+  return: mock_voice_binary(29, mock_voice_transition, blob_random(40))
+
+# Encryption ends, for example because an old client joined.
+fn mock_voice_downgrade() -> int:
+  set mock_voice_transition: mock_voice_transition + 1
+  call: mock_voice_send(mock_voice_socket, 21, "{\"transition_id\":" + mock_voice_transition + ",\"protocol_version\":0}")
+  call: mock_voice_send(mock_voice_socket, 22, "{\"transition_id\":" + mock_voice_transition + "}")
+  set mock_voice_executed: mock_voice_transition
+  return: 0
+
+fn mock_voice_epoch() -> int:
+  return: mock_voice_send(mock_voice_socket, 24, "{\"epoch\":1,\"protocol_version\":1}")
+
+# ---- the gateway ----
+
+fn mock_voice_ready(socket ptr) -> int:
+  set modes: json_get(mock_voice_options, "modes")
+  if: modes == native_null()
+    set modes: json_parse("[\"xsalsa20_poly1305\",\"aead_xchacha20_poly1305_rtpsize\",\"aead_aes256_gcm_rtpsize\"]")
+  return: mock_voice_send(socket, 2, "{\"ssrc\":3000000001,\"ip\":\"127.0.0.1\",\"port\":" + voice_peer_port(mock_voice_peer) + ",\"modes\":" + json_write(modes, 0) + "}")
+
+# fresh 1: a new session gets a new key; a resumed one keeps its key.
+fn mock_voice_select(socket ptr, data ptr, fresh int) -> int:
+  set mode: json_string(json_get(data, "data"), "mode")
+  if: fresh
+    call: json_release(mock_voice_key)
+    set mock_voice_key: json_retain(json_array())
+    set i: 0
+    while: i < 32
+      call: json_push(mock_voice_key, json_int(random_int(256)))
+      set i: i + 1
+    set key: blob_new()
+    set i: 0
+    while: i < 32
+      call: blob_append_int(key, json_as_int(json_item(mock_voice_key, i)), 1, 1)
+      set i: i + 1
+    call: voice_peer_key(mock_voice_peer, mode, key)
+  # The port is whatever the system gave the client.
+  if: json_number(json_get(data, "data"), "port") > 0
+    call: json_set_text(json_get(data, "data"), "port", "any")
+  call: mock_voice_note("VOICE 1", data)
+  return: mock_voice_send(socket, 4, "{\"mode\":" + json_write(json_text(mode), 0) + ",\"secret_key\":" + json_write(mock_voice_key, 0) + ",\"dave_protocol_version\":" + json_number(mock_voice_options, "dave") + "}")
+
+# A key package: invite the client into a new group.
+fn mock_voice_invite(message ptr) -> int:
+  set package: blob_slice(message, 1, blob_size(message) - 1)
+  set welcome: voice_peer_welcome(mock_voice_peer, "100", package)
+  set about: json_object()
+  call: json_set_bool(about, "valid", welcome != native_null())
+  call: mock_voice_note("VOICE " + blob_int(message, 0, 1, 1), about)
+  if: welcome == native_null()
+    return: 0
+  call: mock_voice_binary(25, -1, blob_random(90))
+  set mock_voice_transition: mock_voice_transition + 1
+  return: mock_voice_binary(30, mock_voice_transition, welcome)
+
+fn mock_voice_message(socket ptr, message ptr, fresh int) -> int:
+  set op: json_number(message, "op")
+  set data: json_get(message, "d")
+  if: op == 3
+    set mock_voice_beats: mock_voice_beats + 1
+    if: json_number(data, "seq_ack") > mock_voice_sequence or text_size(json_string(data, "t")) != 10
+      set mock_voice_bad_beats: mock_voice_bad_beats + 1
+    return: ws_send(socket, "{\"op\":6,\"d\":{\"t\":" + json_string(data, "t") + "}}")
+  if: op == 5
+    set mock_voice_spoken: json_flag(data, "speaking") + 2 * mock_voice_spoken
+    return: 0
+  if: op == 1
+    return: mock_voice_select(socket, data, fresh)
+  call: mock_voice_note("VOICE " + op, data)
+  switch: op
+    case 0:
+      if: json_number(mock_voice_options, "refuse") > 0
+        return: mock_voice_drop(json_number(mock_voice_options, "refuse"), json_string(mock_voice_options, "reason"))
+      return: mock_voice_ready(socket)
+    case 7:
+      return: mock_voice_send(socket, 9, "null")
+    case 23:
+      # Every member is ready. The client may confirm the execution as well.
+      if: json_number(data, "transition_id") != mock_voice_executed
+        set mock_voice_executed: json_number(data, "transition_id")
+        return: mock_voice_send(socket, 22, "{\"transition_id\":" + mock_voice_executed + "}")
+      return: 0
+    default:
+      return: 0
+
+# Serves one client. Register it for MOCK_SOCKET, or call it from a handler.
+fn mock_voice_gateway(unused int) -> int:
+  set socket: request_websocket(request_adopt(task_payload()))
+  if: socket == native_null()
+    return: 0
+  set mock_voice_socket: socket
+  set fresh: 1
+  call: ws_send(socket, "{\"op\":8,\"d\":{\"v\":8,\"heartbeat_interval\":700}}")
+  while: not runtime_stopping()
+    set mark: pool_mark()
+    set got: ws_receive(socket, 200.0)
+    if: got < 0
+      break
+    if: got == 1
+      set message: json_parse(ws_text(socket))
+      if: json_number(message, "op") == 7
+        set fresh: 0
+      call: mock_voice_message(socket, message, fresh)
+    if: got == 2
+      call: mock_voice_invite(ws_blob(socket))
+    call: pool_release(mark)
+  if: mock_voice_socket == socket
+    set mock_voice_socket: native_null()
+  return: ws_close(socket, 1000)

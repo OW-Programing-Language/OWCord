@@ -17,3 +17,5 @@ NativeGateway.ow builds Identify/Resume/Heartbeat payloads and processes ACK, se
 ## Complete client
 
 Discord.ow supersedes the phase 1 and 2 adapters for new bots: supervised Gateway, REST rate limits, cache, interactions and builders. See [docs/native-client.md](../docs/native-client.md).
+
+DiscordVoice.ow is optional and plays audio in voice channels. See [docs/native-voice.md](../docs/native-voice.md).

@@ -6,6 +6,7 @@ global mock_port int: 0
 global mock_socket ptr: native_null()
 global mock_requests ptr: native_null()
 global mock_answers ptr: native_null()
+global mock_files ptr: native_null()
 global mock_next_id int: 0
 global mock_failures int: 0
 global mock_identifies int: 0
@@ -35,6 +36,7 @@ fn mock_same(actual string, expected string, what string) -> int:
 fn mock_start() -> int:
   set mock_requests: json_retain(json_array())
   set mock_answers: json_retain(json_object())
+  set mock_files: json_retain(json_object())
   call: ow_rt_spawn(native_callback("mock_serve"), "")
   call: queue_pop("mock-ready", 5000.0)
   set discord_api: "http://127.0.0.1:" + mock_port
@@ -120,7 +122,11 @@ fn mock_serve(unused int) -> int:
     set request: http_next(server, 100.0)
     if: request != native_null()
       if: request_header(request, "sec-websocket-key") != ""
-        call: ow_rt_spawn(native_callback("mock_gateway"), request_share(request))
+        # Sockets for another host go to whoever handles MOCK_SOCKET.
+        if: text_find(request_header(request, "host"), "127.0.0.1", 0) == 0 and request_path(request) == "/" and not mock_contains(request_query(request), "v=8")
+          call: ow_rt_spawn(native_callback("mock_gateway"), request_share(request))
+        else:
+          call: task_emit("MOCK_SOCKET", request_share(request))
       else:
         call: mock_rest(request)
     call: pool_release(mark)
@@ -133,6 +139,23 @@ fn mock_path(request ptr) -> string:
   if: host == "discord.com" or text_find(host, "127.0.0.1", 0) == 0
     return: regex_replace("^/api/v\\d+", request_path(request), "")
   return: host + request_path(request)
+
+# Serves a file of any kind at a path: json_set_text(mock_files, "/a.wav", "/tmp/a.wav")
+# Runs as a task of its own, because a player reads as slowly as it plays.
+fn mock_send_file(unused int) -> int:
+  set request: request_adopt(task_payload())
+  set whole: file_blob(json_string(mock_files, mock_path(request)), 0)
+  set size: blob_size(whole)
+  set range: regex_find("^bytes=(\\d+)", request_header(request, "range"), 1)
+  if: json_size(range) == 0
+    return: request_reply_with(request, 200, "Accept-Ranges: bytes", whole)
+  set first: text_to_int(json_as_text(json_item(json_item(range, 0), 1)))
+  if: first >= size
+    return: request_reply_with(request, 416, "Content-Range: bytes */" + size, native_null())
+  return: request_reply_with(request, 206, "Content-Range: bytes " + first + "-" + (size - 1) + "/" + size, blob_slice(whole, first, size - first))
+
+fn mock_contains(text string, part string) -> int:
+  return: text_find(text, part, 0) >= 0
 
 fn mock_keep_headers(request ptr, entry ptr) -> int:
   set names: text_split(mock_headers, ",")
@@ -147,6 +170,8 @@ fn mock_keep_headers(request ptr, entry ptr) -> int:
 
 fn mock_rest(request ptr) -> int:
   set path: mock_path(request)
+  if: json_has(mock_files, path)
+    return: ow_rt_spawn(native_callback("mock_send_file"), request_share(request))
   set full: path
   if: request_query(request) != ""
     set full: path + "?" + request_query(request)

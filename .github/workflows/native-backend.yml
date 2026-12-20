@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OW-Programing-Language/ow-lang
-          ref: 0a689497867464cad0b8b2d0d7c94d27cd1b9d66
+          ref: b9a2f95bc0efa972a1848c5631c1122a721a2512
           path: .build/ow-lang
       - uses: actions/setup-java@v4
         with:
@@ -43,17 +43,22 @@ jobs:
     steps:
       - run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git maven openjdk-21-jdk-headless clang libclang-rt-dev pkg-config libyaml-dev libcurl4-openssl-dev libssl-dev libsqlite3-dev libjson-c-dev libpcre2-dev
+          apt-get install -y --no-install-recommends ca-certificates git maven openjdk-21-jdk-headless clang libclang-rt-dev pkg-config libyaml-dev libcurl4-openssl-dev libssl-dev libsqlite3-dev libjson-c-dev libpcre2-dev libsodium-dev
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: OW-Programing-Language/ow-lang
-          ref: 0a689497867464cad0b8b2d0d7c94d27cd1b9d66
+          ref: b9a2f95bc0efa972a1848c5631c1122a721a2512
           path: .build/ow-lang
       - run: mvn -B -ntp -f .build/ow-lang/pom.xml -DskipTests package
-      - run: |
+      - shell: bash
+        run: |
           java -jar .build/ow-lang/target/OwIDE.jar deps install native
           java -jar .build/ow-lang/target/OwIDE.jar llvm native/client_test.ow /tmp/client.ll
           clang -g -O1 -Wno-override-module -fsanitize=${{ matrix.sanitizer }} /tmp/client.ll .build/ow-lang/native-system/ow_runtime.c .build/ow-lang/native-system/ow_runtime_data.c .build/ow-lang/native-system/ow_runtime_net.c .build/ow-lang/native-system/ow_system*.c \
             $(pkg-config --cflags --libs yaml-0.1 libcurl openssl sqlite3 json-c libpcre2-8) -lm -lpthread -o /tmp/client
           timeout 120 /tmp/client
+          java -jar .build/ow-lang/target/OwIDE.jar llvm native/voice_test.ow /tmp/voice.ll
+          clang -g -O1 -Wno-override-module -fsanitize=${{ matrix.sanitizer }} /tmp/voice.ll .build/ow-lang/native-system/ow_runtime{,_data,_net,_voice,_voice_peer}.c .build/ow-lang/native-system/ow_system*.c \
+            $(pkg-config --cflags --libs yaml-0.1 libcurl openssl sqlite3 json-c libpcre2-8 libsodium) -lm -lpthread -o /tmp/voice
+          timeout 120 /tmp/voice

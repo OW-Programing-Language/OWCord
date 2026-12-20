@@ -1,0 +1,476 @@
+import "Discord.ow"
+import "@owsystem/native-system/Voice.ow"
+
+# Optional: voice connections that play audio. Link ow_runtime_voice.c
+# and libsodium. See docs/native-voice.md.
+#
+#   voice_start()                     once, after runtime_start
+#   voice_join(guild, channel, ...)   "" or an error text
+#   voice_feed(guild, blob)           Ogg Opus bytes, from @owsystem Voice.ow
+#   voice_leave(guild)
+#
+# Call voice_state_event and voice_server_event from your handlers of
+# VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE.
+
+global voice_scheme string: "wss://"
+# guild -> {status, error, session, turn, speaking, dave, ...}
+# status: "new", "connecting", "ready" or "dead"
+global voice_links ptr: native_null()
+global voice_turns int: 0
+
+fn voice_start() -> int:
+  if: voice_links == native_null()
+    set voice_links: json_retain(json_object())
+  return: 0
+
+fn voice_link(guild string) -> ptr:
+  return: json_get(voice_links, guild)
+
+fn voice_status(guild string) -> string:
+  return: json_string(voice_link(guild), "status")
+
+# 1 while joined or on the way back to a voice server that dropped us.
+fn voice_connected(guild string) -> int:
+  set status: voice_status(guild)
+  return: status != "" and status != "dead"
+
+fn voice_ready(guild string) -> int:
+  return: voice_status(guild) == "ready"
+
+fn voice_socket_name(guild string) -> string:
+  return: "voice:" + guild
+
+# ---- joining and leaving ----
+
+# Joins a channel and waits until audio can be sent. Discord says nothing when
+# the bot may not join, so the wait ends after some seconds.
+fn voice_join(guild string, channel string, mute int, deaf int, seconds float) -> string:
+  if: voice_connected(guild)
+    call: voice_leave(guild)
+  if: json_flag(voice_link(guild), "leaving")
+    call: voice_wait_left(guild, 3.0)
+  set link: json_object()
+  set voice_turns: voice_turns + 1
+  call: json_set_text(link, "status", "new")
+  call: json_set_int(link, "turn", voice_turns)
+  call: json_set(voice_links, guild, link)
+  if: discord_join_voice(guild, channel, mute, deaf) != 0
+    call: voice_end(guild, "not connected to Discord")
+    return: "not connected to Discord"
+  set until: time_now() + seconds
+  while: time_now() < until and not runtime_stopping()
+    if: json_string(link, "status") == "ready"
+      return: ""
+    if: json_string(link, "status") == "dead"
+      if: json_string(link, "error") == ""
+        return: "disconnected while joining"
+      return: json_string(link, "error")
+    call: task_sleep(10.0)
+  call: voice_fail(guild, json_number(link, "turn"), "timed out waiting for the voice connection")
+  return: json_string(link, "error")
+
+# Tells Discord to leave and waits until it did.
+fn voice_leave(guild string) -> int:
+  if: discord_join_voice(guild, "", 1, 1) == 0
+    call: voice_wait_left(guild, 5.0)
+  return: voice_end(guild, "")
+
+# A join sent before Discord confirmed the leave would be undone by it.
+fn voice_wait_left(guild string, seconds float) -> int:
+  set until: time_now() + seconds
+  while: time_now() < until
+    if: not voice_connected(guild) and discord_voice(guild, discord_user_id()) == native_null()
+      return: 1
+    call: task_sleep(10.0)
+  return: 0
+
+# Closes our connection without leaving the channel, for a program that lets
+# another server (Lavalink) speak there.
+fn voice_release(guild string) -> int:
+  return: voice_end(guild, "")
+
+fn voice_end(guild string, problem string) -> int:
+  set link: voice_link(guild)
+  if: link == native_null() or json_string(link, "status") == "dead"
+    return: 0
+  call: json_set_text(link, "status", "dead")
+  call: json_set_text(link, "error", problem)
+  call: json_set_int(link, "turn", 0)
+  call: ws_shutdown(ws_named(voice_socket_name(guild)), 1000)
+  return: voice_close(guild)
+
+# An error that reconnecting cannot fix: hang up and leave the channel.
+fn voice_fail(guild string, turn int, problem string) -> int:
+  if: not voice_mine(guild, turn)
+    return: 0
+  call: log_line("ERROR", "voice connection lost guild=" + guild + ": " + problem)
+  # Leave first: once the link is dead another task may join again.
+  call: json_set_bool(voice_link(guild), "leaving", 1)
+  call: discord_join_voice(guild, "", 1, 1)
+  return: voice_end(guild, problem)
+
+# A connection task works only as long as its turn is the link's.
+fn voice_mine(guild string, turn int) -> int:
+  return: json_number(voice_link(guild), "turn") == turn
+
+# ---- events of the main gateway ----
+
+fn voice_state_event(event ptr) -> int:
+  set guild: json_string(event, "guild_id")
+  set link: voice_link(guild)
+  if: json_string(event, "user_id") != discord_user_id() or link == native_null()
+    return: 0
+  # Handlers may run late; the cache always has the newest state.
+  set state: event
+  if: discord_guild(guild) != native_null()
+    set state: discord_voice(guild, discord_user_id())
+  if: json_string(state, "channel_id") == ""
+    # Still joining: this is the late end of an earlier connection.
+    if: json_string(link, "session") == ""
+      return: 0
+    return: voice_end(guild, "")
+  return: json_set_text(link, "session", json_string(state, "session_id"))
+
+# Also sent when the call moves to another voice server.
+fn voice_server_event(event ptr) -> int:
+  set guild: json_string(event, "guild_id")
+  if: not voice_connected(guild)
+    return: 0
+  set link: voice_link(guild)
+  set voice_turns: voice_turns + 1
+  call: json_set_int(link, "turn", voice_turns)
+  if: json_string(link, "status") == "ready"
+    call: json_set_text(link, "status", "connecting")
+  call: ws_shutdown(ws_named(voice_socket_name(guild)), 1000)
+  # No endpoint: the old server is gone and another event follows.
+  if: json_string(event, "endpoint") == ""
+    return: 0
+  set start: json_object()
+  call: json_set_text(start, "guild", guild)
+  call: json_set_int(start, "turn", voice_turns)
+  call: json_set(start, "endpoint", json_get(event, "endpoint"))
+  call: json_set(start, "token", json_get(event, "token"))
+  return: ow_rt_spawn(native_callback("voice_gateway_task"), json_write(start, 0))
+
+# ---- voice gateway ----
+
+fn voice_op(socket ptr, op int, data ptr) -> int:
+  set message: json_object()
+  call: json_set_int(message, "op", op)
+  call: json_set(message, "d", data)
+  return: ws_send(socket, json_write(message, 0))
+
+# Announces audio. -1 while there is no connection.
+fn voice_speaking(guild string, on int) -> int:
+  set socket: ws_named(voice_socket_name(guild))
+  if: socket == native_null()
+    return: -1
+  call: json_set_bool(voice_link(guild), "speaking", on)
+  set data: json_object()
+  call: json_set_bool(data, "speaking", on)
+  call: json_set_int(data, "delay", 0)
+  return: voice_op(socket, 5, data)
+
+fn voice_identify(socket ptr, start ptr, again int) -> int:
+  set link: voice_link(json_string(start, "guild"))
+  set data: json_object()
+  call: json_set(data, "server_id", json_get(start, "guild"))
+  if: not again
+    call: json_set_text(data, "user_id", discord_user_id())
+  call: json_set(data, "session_id", json_get(link, "session"))
+  call: json_set(data, "token", json_get(start, "token"))
+  if: again
+    call: json_set_int(data, "seq_ack", json_number(link, "sequence"))
+    return: voice_op(socket, 7, data)
+  call: json_set_int(data, "max_dave_protocol_version", 1)
+  return: voice_op(socket, 0, data)
+
+fn voice_heartbeat(socket ptr, link ptr) -> int:
+  set data: json_object()
+  call: json_set(data, "t", json_parse(text_fixed(time_now(), 0)))
+  call: json_set_int(data, "seq_ack", json_number(link, "sequence"))
+  return: voice_op(socket, 3, data)
+
+# Connects to the audio server, learns our address there and picks an
+# encryption mode. Returns "" or what went wrong.
+fn voice_open_audio(guild string, socket ptr) -> string:
+  set server: json_get(voice_link(guild), "server")
+  set ssrc: json_string(server, "ssrc")
+  if: voice_open(guild, json_string(server, "ip"), json_number(server, "port"), ssrc) != 0
+    return: "cannot reach " + json_string(server, "ip") + ":" + json_string(server, "port")
+  set address: text_split(voice_discover(guild, 8000.0), " ")
+  if: json_size(address) != 2
+    return: "the voice server does not answer"
+  set modes: json_get(server, "modes")
+  set mode: ""
+  set i: 0
+  while: i < json_size(modes)
+    set offered: json_as_text(json_item(modes, i))
+    if: offered == "aead_aes256_gcm_rtpsize" or (offered == "aead_xchacha20_poly1305_rtpsize" and mode == "")
+      set mode: offered
+    set i: i + 1
+  set data: json_object()
+  call: json_set(data, "address", json_item(address, 0))
+  call: json_set_int(data, "port", text_to_int(json_as_text(json_item(address, 1))))
+  call: json_set_text(data, "mode", mode)
+  set select: json_object()
+  call: json_set_text(select, "protocol", "udp")
+  call: json_set(select, "data", data)
+  call: voice_op(socket, 1, select)
+  return: ""
+
+# The session key arrived: audio can flow.
+fn voice_unlock(guild string, socket ptr, data ptr) -> string:
+  set link: voice_link(guild)
+  set numbers: json_get(data, "secret_key")
+  set key: blob_new()
+  set i: 0
+  while: i < json_size(numbers)
+    call: blob_append_int(key, json_as_int(json_item(numbers, i)), 1, 1)
+    set i: i + 1
+  if: voice_key(guild, json_string(data, "mode"), key) != 0
+    return: "unknown encryption mode: " + json_string(data, "mode")
+  call: voice_dave_begin(guild, json_number(data, "dave_protocol_version"))
+  call: json_set_text(link, "status", "ready")
+  # A new server does not know yet that we were speaking.
+  if: json_flag(link, "speaking")
+    call: voice_speaking(guild, 1)
+  if: json_number(data, "dave_protocol_version") > 0
+    call: voice_dave_offer(guild, socket)
+  return: ""
+
+# Handles one message; returns "" or an error that ends the connection.
+fn voice_message(guild string, socket ptr, message ptr) -> string:
+  set link: voice_link(guild)
+  set data: json_get(message, "d")
+  if: json_kind(json_get(message, "seq")) == "int"
+    call: json_set_int(link, "sequence", json_number(message, "seq"))
+  switch: json_number(message, "op")
+    case 2:
+      call: json_set(link, "server", data)
+      set problem: voice_open_audio(guild, socket)
+      if: problem != ""
+        return: "error opening udp connection, " + problem
+      return: ""
+    case 4:
+      return: voice_unlock(guild, socket, data)
+    case 8:
+      call: json_set_float(link, "interval", json_decimal(data, "heartbeat_interval") / 1000.0)
+      call: json_set_float(link, "next_beat", time_now())
+      return: ""
+    case 21:
+      call: voice_dave_prepare(link, json_number(data, "transition_id"), json_number(data, "protocol_version"))
+      return: ""
+    case 22:
+      call: voice_dave_execute(guild, socket, json_number(data, "transition_id"))
+      return: ""
+    case 24:
+      call: voice_dave_off(guild)
+      call: json_set_bool(json_get(link, "dave"), "joined", 0)
+      call: voice_dave_offer(guild, socket)
+      return: ""
+    default:
+      return: ""
+
+# One connection, from the first message to its end. Returns "" when it closed
+# (see ws_code), otherwise an error.
+fn voice_listen(guild string, turn int, socket ptr) -> string:
+  set link: voice_link(guild)
+  call: json_set_float(link, "interval", 0.0)
+  call: json_set_float(link, "next_beat", time_now() + 60.0)
+  set problem: ""
+  while: voice_mine(guild, turn) and problem == ""
+    set mark: pool_mark()
+    set wait: (json_decimal(link, "next_beat") - time_now()) * 1000.0
+    if: wait < 0.0
+      set wait: 0.0
+    if: wait > 1000.0
+      set wait: 1000.0
+    set got: ws_receive(socket, wait)
+    if: got == 1 and voice_mine(guild, turn)
+      set problem: voice_message(guild, socket, json_parse(ws_text(socket)))
+    if: got == 2 and voice_mine(guild, turn)
+      call: voice_dave_message(guild, socket, ws_blob(socket))
+    if: got >= 0 and time_now() >= json_decimal(link, "next_beat")
+      call: voice_heartbeat(socket, link)
+      call: json_set_float(link, "next_beat", time_now() + json_decimal(link, "interval"))
+    if: voice_failures(guild) > 250
+      set problem: "udp write error"
+    call: pool_release(mark)
+    if: got < 0
+      break
+  return: problem
+
+# Close codes after which Discord does not want this session back: kicked or
+# moved, encryption required, rate limited, call ended.
+fn voice_is_final(code int) -> int:
+  return: code == 4014 or code == 4017 or code == 4021 or code == 4022
+
+fn voice_close_text(code int, reason string) -> string:
+  set text: "websocket: close " + code
+  switch: code
+    case 1000:
+      set text: text + " (normal)"
+    case 1001:
+      set text: text + " (going away)"
+    case 1002:
+      set text: text + " (protocol error)"
+    case 1005:
+      set text: text + " (no status)"
+    case 1008:
+      set text: text + " (policy violation)"
+    case 1011:
+      set text: text + " (internal server error)"
+    default:
+      set text: text
+  if: reason != ""
+    return: text + ": " + reason
+  return: text
+
+# Waits for the session id, which Discord sends in an event of its own.
+fn voice_wait_session(guild string, turn int) -> int:
+  set until: time_now() + 1.0
+  while: json_string(voice_link(guild), "session") == "" and time_now() < until
+    if: not voice_mine(guild, turn)
+      return: 0
+    call: task_sleep(5.0)
+  return: json_string(voice_link(guild), "session") != ""
+
+# Connects; after a drop the server may need a moment to come back.
+fn voice_dial(guild string, turn int, url string, tries int) -> ptr:
+  set try: 1
+  while: voice_mine(guild, turn)
+    set socket: ws_connect(url, "", 20000)
+    if: socket != native_null() or try >= tries
+      return: socket
+    call: task_sleep(1000.0 * try)
+    set try: try + 1
+  return: native_null()
+
+fn voice_gateway_task(unused int) -> int:
+  set start: json_parse(task_payload())
+  set guild: json_string(start, "guild")
+  set turn: json_number(start, "turn")
+  if: not voice_wait_session(guild, turn)
+    return: voice_fail(guild, turn, "did not receive voice Session ID in time")
+  set link: voice_link(guild)
+  call: json_set_int(link, "sequence", -1)
+  set attempt: 0
+  while: attempt < 100 and voice_mine(guild, turn)
+    set mark: pool_mark()
+    call: json_set_text(link, "status", "connecting")
+    set url: voice_scheme + json_string(start, "endpoint")
+    set tries: 1
+    if: attempt > 0
+      set tries: 5
+    set socket: voice_dial(guild, turn, url + "/?v=8", tries)
+    if: not voice_mine(guild, turn)
+      call: ws_close(socket, 1000)
+      return: 0
+    if: socket == native_null()
+      return: voice_fail(guild, turn, "error connecting to voice endpoint " + url + "?v=8, websocket: bad handshake")
+    call: ws_name(socket, voice_socket_name(guild))
+    call: voice_identify(socket, start, attempt > 0)
+    set problem: ""
+    if: attempt > 0
+      call: voice_dave_off(guild)
+      set problem: voice_open_audio(guild, socket)
+      if: problem != ""
+        set problem: "failed to resume UDP connection, " + problem
+    if: problem == ""
+      set problem: voice_listen(guild, turn, socket)
+    set code: ws_code(socket)
+    set reason: ws_reason(socket)
+    call: ws_close(socket, 1000)
+    if: not voice_mine(guild, turn)
+      return: 0
+    if: problem != ""
+      return: voice_fail(guild, turn, problem)
+    call: json_set_text(link, "status", "connecting")
+    if: voice_is_final(code)
+      return: voice_after_final(guild, turn, voice_close_text(code, reason))
+    if: code != 4015 and code != 1006
+      return: voice_fail(guild, turn, "voice websocket closed, " + voice_close_text(code, reason))
+    call: log_line("INFO", "voice socket disconnected, reconnecting guild=" + guild + " code=" + code)
+    call: pool_release(mark)
+    set attempt: attempt + 1
+  return: voice_fail(guild, turn, "reconnection limit reached")
+
+# A main gateway event normally follows at once: we left, or have a new server.
+fn voice_after_final(guild string, turn int, problem string) -> int:
+  set until: time_now() + 15.0
+  while: voice_mine(guild, turn) and time_now() < until
+    call: task_sleep(50.0)
+  return: voice_fail(guild, turn, "voice websocket closed, " + problem)
+
+# ---- end-to-end encryption (DAVE) ----
+# The bot takes part as a member that others invite: it hands out a key package
+# and joins with the Welcome it gets back. When the group changes it asks to be
+# invited again instead of following the commit.
+
+fn voice_dave_begin(guild string, version int) -> int:
+  set dave: json_object()
+  call: voice_dave_off(guild)
+  return: json_set(voice_link(guild), "dave", dave)
+
+# Sends a new key package.
+fn voice_dave_offer(guild string, socket ptr) -> int:
+  set package: voice_dave_package(guild, discord_user_id())
+  if: package == native_null()
+    return: log_line("ERROR", "DAVE key package generation failed guild=" + guild)
+  set message: blob_new()
+  call: blob_append_int(message, 26, 1, 1)
+  call: blob_append(message, package)
+  return: ws_send_blob(socket, message)
+
+fn voice_dave_answer(socket ptr, op int, transition int) -> int:
+  set data: json_object()
+  call: json_set_int(data, "transition_id", transition)
+  return: voice_op(socket, op, data)
+
+fn voice_dave_prepare(link ptr, transition int, version int) -> int:
+  set dave: json_get(link, "dave")
+  call: json_set_int(dave, "transition", transition)
+  return: json_set_int(dave, "version", version)
+
+# Binary messages: sequence (2 bytes), opcode, payload.
+fn voice_dave_message(guild string, socket ptr, message ptr) -> int:
+  set link: voice_link(guild)
+  set dave: json_get(link, "dave")
+  if: blob_size(message) < 3 or dave == native_null()
+    return: 0
+  call: json_set_int(link, "sequence", blob_int(message, 0, 2, 1))
+  set transition: blob_int(message, 3, 2, 1)
+  switch: blob_int(message, 2, 1, 1)
+    case 29:
+      # The group changed without us: ask for another invitation.
+      if: blob_size(message) < 5
+        return: 0
+      call: voice_dave_answer(socket, 31, transition)
+      call: json_set_bool(dave, "joined", 0)
+      call: json_set_bool(dave, "waiting", 1)
+      return: voice_dave_offer(guild, socket)
+    case 30:
+      if: blob_size(message) < 5
+        return: 0
+      set problem: voice_dave_welcome(guild, discord_user_id(), blob_slice(message, 5, blob_size(message) - 5))
+      if: problem != ""
+        return: log_line("ERROR", "DAVE welcome processing failed guild=" + guild + ": " + problem)
+      call: json_set_bool(dave, "joined", 1)
+      call: voice_dave_prepare(link, transition, 1)
+      return: voice_dave_answer(socket, 23, transition)
+    default:
+      return: 0
+
+fn voice_dave_execute(guild string, socket ptr, transition int) -> int:
+  set dave: json_get(voice_link(guild), "dave")
+  if: dave == native_null()
+    return: 0
+  if: transition == json_number(dave, "transition")
+    # Encryption goes on only for a group we joined since the last transition.
+    if: json_number(dave, "version") == 0 or not json_flag(dave, "joined")
+      call: voice_dave_off(guild)
+    call: json_set_bool(dave, "joined", 0)
+  if: not json_flag(dave, "waiting")
+    call: voice_dave_answer(socket, 23, transition)
+  return: json_set_bool(dave, "waiting", 0)
