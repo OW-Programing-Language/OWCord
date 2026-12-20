@@ -46,6 +46,8 @@ fn test_rest() -> int:
   call: mock_check(mock_find("PUT /channels/5/messages/6/reactions/%F0%9F%91%8D/@me") != native_null(), "reaction route")
   call: discord_timeout("1", "2", 0.0)
   call: mock_same(json_string(mock_find("PATCH /guilds/1/members/2"), "body"), "{\"communication_disabled_until\":null}", "lift timeout")
+  call: discord_set_permission("5", "6", 0, "0", "2048")
+  call: mock_same(json_string(mock_find("PUT /channels/5/permissions/6"), "body"), "{\"id\":\"6\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"}", "permission rule")
   set files: json_array()
   call: discord_file(files, "a.txt", "text/plain", blob_text("file body"))
   call: discord_send_files("5", discord_message("with file"), files)
