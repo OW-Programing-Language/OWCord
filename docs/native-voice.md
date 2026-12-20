@@ -1,7 +1,7 @@
 # Native voice
 
 `native/DiscordVoice.ow` plays audio in voice channels. It is optional: only
-programs that import it need libsodium and the extra build flags.
+programs that import it need libsodium.
 
 ```ow
 import "@owcord/native/DiscordVoice.ow"
@@ -29,10 +29,10 @@ fn play(guild string, channel string, ogg ptr) -> int:
   return: voice_leave(guild)
 ```
 
-Build with
+Also link the runtime's voice part:
 
 ```sh
-clang ... -DOW_VOICE $(pkg-config --cflags --libs libsodium)
+clang ... native-system/ow_runtime_voice.c $(pkg-config --cflags --libs libsodium)
 ```
 
 - Audio is Opus with 20 ms packets, as Ogg (`voice_feed`) or packet by packet

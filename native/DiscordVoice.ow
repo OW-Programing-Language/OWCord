@@ -1,8 +1,8 @@
 import "Discord.ow"
 import "@owsystem/native-system/Voice.ow"
 
-# Optional: voice connections that play audio. Build with -DOW_VOICE and link
-# libsodium. See docs/native-voice.md.
+# Optional: voice connections that play audio. Link ow_runtime_voice.c
+# and libsodium. See docs/native-voice.md.
 #
 #   voice_start()                     once, after runtime_start
 #   voice_join(guild, channel, ...)   "" or an error text
@@ -104,9 +104,10 @@ fn voice_fail(guild string, turn int, problem string) -> int:
   if: not voice_mine(guild, turn)
     return: 0
   call: log_line("ERROR", "voice connection lost guild=" + guild + ": " + problem)
-  call: voice_end(guild, problem)
+  # Leave first: once the link is dead another task may join again.
   call: json_set_bool(voice_link(guild), "leaving", 1)
-  return: discord_join_voice(guild, "", 1, 1)
+  call: discord_join_voice(guild, "", 1, 1)
+  return: voice_end(guild, problem)
 
 # A connection task works only as long as its turn is the link's.
 fn voice_mine(guild string, turn int) -> int:
@@ -124,6 +125,9 @@ fn voice_state_event(event ptr) -> int:
   if: discord_guild(guild) != native_null()
     set state: discord_voice(guild, discord_user_id())
   if: json_string(state, "channel_id") == ""
+    # Still joining: this is the late end of an earlier connection.
+    if: json_string(link, "session") == ""
+      return: 0
     return: voice_end(guild, "")
   return: json_set_text(link, "session", json_string(state, "session_id"))
 

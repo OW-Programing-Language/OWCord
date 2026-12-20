@@ -6,4 +6,4 @@ dependencies:
   - name: owsystem
     repository: github
     path: OW-Programing-Language/ow-lang
-    version: 83e0dcda7e1335c992a324058a0ddfc5dc2abe7d
+    version: 0a689497867464cad0b8b2d0d7c94d27cd1b9d66
