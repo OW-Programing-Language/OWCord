@@ -15,6 +15,8 @@ global mock_sequence int: 0
 global mock_silent int: 0
 global mock_interval int: 400
 global mock_guilds string: "[]"
+# Further request headers to record, in lower case and separated by commas.
+global mock_headers string: ""
 
 fn mock_check(ok int, what string) -> int:
   if: not ok
@@ -50,8 +52,7 @@ fn mock_answer_once(route string, status int, body string) -> int:
   set answer: json_object()
   call: json_set_int(answer, "status", status)
   call: json_set_text(answer, "body", body)
-  call: json_set_bool(answer, "once", 1)
-  return: json_set(mock_answers, route, answer)
+  return: json_set(mock_answers, "once " + route, answer)
 
 fn mock_clear() -> int:
   while: json_size(mock_requests) > 0
@@ -133,6 +134,17 @@ fn mock_path(request ptr) -> string:
     return: regex_replace("^/api/v\\d+", request_path(request), "")
   return: host + request_path(request)
 
+fn mock_keep_headers(request ptr, entry ptr) -> int:
+  set names: text_split(mock_headers, ",")
+  set kept: json_object()
+  set i: 0
+  while: i < json_size(names)
+    set name: json_as_text(json_item(names, i))
+    if: name != "" and request_header(request, name) != ""
+      call: json_set_text(kept, name, request_header(request, name))
+    set i: i + 1
+  return: json_set(entry, "headers", kept)
+
 fn mock_rest(request ptr) -> int:
   set path: mock_path(request)
   set full: path
@@ -149,12 +161,15 @@ fn mock_rest(request ptr) -> int:
   call: json_set_text(entry, "body", body)
   call: json_set_text(entry, "authorization", request_header(request, "authorization"))
   call: json_set_text(entry, "reason", request_header(request, "x-audit-log-reason"))
+  call: mock_keep_headers(request, entry)
   call: json_push(mock_requests, entry)
   set route: request_method(request) + " " + path
-  set answer: json_get(mock_answers, route)
+  set answer: json_get(mock_answers, "once " + route)
   if: answer != native_null()
-    if: json_flag(answer, "once")
-      call: json_remove(mock_answers, route)
+    call: json_remove(mock_answers, "once " + route)
+  else:
+    set answer: json_get(mock_answers, route)
+  if: answer != native_null()
     return: request_reply_text(request, json_number(answer, "status"), "application/json", json_string(answer, "body"))
   if: path == "/gateway/bot" or path == "/gateway"
     return: request_reply_text(request, 200, "application/json", "{\"url\":\"ws://127.0.0.1:" + mock_port + "\",\"session_start_limit\":{\"remaining\":1000,\"reset_after\":0}}")

@@ -273,6 +273,7 @@ fn discord_delete_channel(channel string) -> ptr:
 # kind: 0 role, 1 member. allow and deny are permission bits as text.
 fn discord_set_permission(channel string, target string, kind int, allow string, deny string) -> ptr:
   set body: json_object()
+  call: json_set_text(body, "id", target)
   call: json_set_int(body, "type", kind)
   call: json_set_text(body, "allow", allow)
   call: json_set_text(body, "deny", deny)
@@ -831,6 +832,8 @@ fn discord_cache_event(name string, data ptr) -> int:
       call: discord_cache_count(guild, 1)
     case "GUILD_MEMBER_REMOVE":
       call: discord_cache_count(guild, -1)
+    case "GUILD_EMOJIS_UPDATE":
+      call: json_set(discord_guild(guild), "emojis", json_get(data, "emojis"))
     case "VOICE_STATE_UPDATE":
       set voices: json_get(discord_guild(guild), "voice_states")
       if: json_string(data, "channel_id") == ""

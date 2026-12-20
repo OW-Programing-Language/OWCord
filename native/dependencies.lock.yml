@@ -3,5 +3,5 @@ dependencies:
   - name: "owsystem"
     repository: "github"
     path: "OW-Programing-Language/ow-lang"
-    version: "88ec149c14267e002b09ced7152e6991db108863"
-    commit: "88ec149c14267e002b09ced7152e6991db108863"
+    version: "0a689497867464cad0b8b2d0d7c94d27cd1b9d66"
+    commit: "0a689497867464cad0b8b2d0d7c94d27cd1b9d66"
