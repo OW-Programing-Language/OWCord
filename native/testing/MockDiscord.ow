@@ -123,7 +123,7 @@ fn mock_serve(unused int) -> int:
     if: request != native_null()
       if: request_header(request, "sec-websocket-key") != ""
         # Sockets for another host go to whoever handles MOCK_SOCKET.
-        if: text_find(request_header(request, "host"), "127.0.0.1", 0) == 0 and request_path(request) == "/" and not contains_text(request_query(request), "v=8")
+        if: text_find(request_header(request, "host"), "127.0.0.1", 0) == 0 and request_path(request) == "/" and not mock_contains(request_query(request), "v=8")
           call: ow_rt_spawn(native_callback("mock_gateway"), request_share(request))
         else:
           call: task_emit("MOCK_SOCKET", request_share(request))
@@ -154,7 +154,7 @@ fn mock_send_file(unused int) -> int:
     return: request_reply_with(request, 416, "Content-Range: bytes */" + size, native_null())
   return: request_reply_with(request, 206, "Content-Range: bytes " + first + "-" + (size - 1) + "/" + size, blob_slice(whole, first, size - first))
 
-fn contains_text(text string, part string) -> int:
+fn mock_contains(text string, part string) -> int:
   return: text_find(text, part, 0) >= 0
 
 fn mock_keep_headers(request ptr, entry ptr) -> int:
